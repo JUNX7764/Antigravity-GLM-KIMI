@@ -1,0 +1,9 @@
+{
+  "display_name": "Kimi 控制台",
+  "description": "管理 Kimi 协同配置、历史会话和任务进度。",
+  "command": "node",
+  "args": ["server.mjs"],
+  "restart_policy": "on-failure",
+  "has_web_ui": true,
+  "ui_config": { "views": [{ "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "path": "/", "title": "Kimi 控制台" }] }
+}

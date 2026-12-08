@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Kimi 控制台</title>
+<script src="/preload.js"></script>
+<style>
+:root{color-scheme:light;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1F2329;background:#F5F6F8}*{box-sizing:border-box}body{margin:0;min-width:0;padding:14px 12px 112px}button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.55}header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}h1{font-size:16px;margin:0}h2{font-size:13px;margin:0 0 10px}.card{background:#fff;border:1px solid #E2E5EA;border-radius:9px;padding:12px;margin-bottom:10px;min-width:0}.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.between{justify-content:space-between}.muted,.hint{color:#646A73;font-size:12px}.hint{margin:6px 0 0}.badge{border:1px solid #E2E5EA;border-radius:20px;padding:2px 8px;font-size:11px;color:#646A73}.health{margin:8px 0 12px;gap:12px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#aab0b8;margin-right:5px}.dot.ok{background:#408c68}.dot.bad{background:#c65c55}label.field{display:block;margin:10px 0 5px;font-weight:600}select,input[type=search]{width:100%;min-width:0;border:1px solid #E2E5EA;border-radius:6px;background:#fff;color:#1F2329;padding:8px}button{border:1px solid #E2E5EA;border-radius:6px;background:white;color:#1F2329;padding:7px 10px}.icon{padding:4px 8px}.segment{display:flex;border:1px solid #E2E5EA;border-radius:6px;overflow:hidden}.segment label{flex:1;text-align:center;padding:6px;cursor:pointer}.segment label:has(input:checked){background:#30363d;color:#fff}.segment input{position:absolute;opacity:0}.segment label:focus-within{outline:2px solid #646A73;outline-offset:-2px}details>summary{cursor:pointer;font-weight:600}details>summary::marker{color:#646A73}.sessions{display:grid;gap:4px;max-height:260px;overflow:auto;margin-top:9px}.session{display:flex;gap:8px;align-items:flex-start;border:1px solid #E2E5EA;border-radius:6px;padding:8px;cursor:pointer;min-width:0}.session:has(input:checked){border-color:#646A73;background:#F5F6F8}.session input{margin:3px 0}.session span{min-width:0;overflow-wrap:anywhere}.session small{display:block;color:#646A73}.force{display:block;margin-top:8px}.warning{color:#805d31}.status-line{overflow-wrap:anywhere}.danger{color:#a3322c;border-color:#dfb9b6}.log,pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;font:12px/1.5 ui-monospace,monospace;color:#646A73;margin:8px 0 0}.footer{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #E2E5EA;padding:10px 12px;display:grid;grid-template-columns:1fr auto;gap:8px}.primary{background:#252a30;color:white;border-color:#252a30;font-weight:600}.notice{grid-column:1/-1;color:#646A73;font-size:12px;min-height:0}.notice:empty{display:none}
+</style></head><body>
+<header><h1>Kimi 控制台</h1><span id="lock" class="badge">未锁定</span></header>
+<section class="card" aria-label="配置与健康状态"><div class="row between"><strong>配置与健康</strong><button id="refresh" class="icon" aria-label="刷新状态">刷新</button></div><div class="row health muted"><span><i id="cliDot" class="dot"></i>Kimi 配置 / CLI</span><span><i id="localDot" class="dot"></i>本地 8001</span></div><label class="field" for="model">模型</label><select id="model"></select><label class="field">权限档位</label><div class="segment" role="radiogroup" aria-label="权限档位"><label><input type="radio" name="permission" value="yolo" checked>yolo</label><label><input type="radio" name="permission" value="auto">auto</label></div><p id="permissionHint" class="hint" hidden>当前 CLI 2.9.0 非交互仅支持 auto，首次派活会先征求确认</p><p id="effort" class="hint"></p></section>
+<section class="card"><details open><summary>项目与历史会话</summary><p id="workspace" class="hint">正在获取工作区…</p><label class="field" for="search">搜索会话</label><input id="search" type="search" placeholder="搜索标题、项目或会话"><div id="sessions" class="sessions" role="radiogroup" aria-label="选择历史会话"></div><p id="mismatch" class="hint warning" hidden></p><label class="force"><input id="force" type="checkbox"> 强制续聊</label></details></section>
+<section class="card" aria-label="任务状态"><div class="row between"><h2>任务状态与改动</h2><button id="stop" class="danger" hidden>停止任务</button></div><div id="run" class="status-line muted">暂无任务</div><details><summary>完整日志</summary><pre id="logs">暂无日志</pre></details><details open><summary>改动摘要</summary><pre id="diff">暂无改动</pre></details></section>
+<footer class="footer"><button id="apply" class="primary">应用配置 / 原位续聊</button><button id="handoff">仅用 Antigravity</button><div id="notice" class="notice" role="status" aria-live="polite"></div></footer>
+<script>
+(() => {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const state = { workspace: '', convId: window.sidecar?.conversationId ? 'conv-' + window.sidecar.conversationId : (window.sidecar ? '' : 'conv-standalone-debug'), models: [], sessions: [], selected: '', rejected: '', force: false, initialized: false, status: null, polling: false };
+const notice = (text) => { $('notice').textContent = text || ''; };
+async function api(route, options = {}) {
+  const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window);
+  const response = await fetcher(route, options);
+  const data = await response.json();
+  if (!response.ok || !data.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+function query(extra = {}) { return new URLSearchParams({ workspace: state.workspace, convId: state.convId, ...extra }).toString(); }
+async function post(route, data) { return api(route, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({workspace:state.workspace, convId:state.convId, ...data}) }); }
+function permission() { return document.querySelector('input[name="permission"]:checked').value; }
+function modelChanged() {
+  const model = state.models.find((m) => m.alias === $('model').value);
+  $('effort').textContent = '思考深度：' + (model?.defaultEffort || '未配置') + (model?.supportEfforts?.length ? '（可用：' + model.supportEfforts.join('、') + '）' : '');
+  checkMismatch();
+}
+function checkMismatch() {
+  const session = state.sessions.find((s) => s.id === (state.selected || state.rejected));
+  const last = session?.lastModel;
+  const model = state.models.find((m) => m.alias === $('model').value);
+  const different = last?.known && (last.alias ? last.alias !== model?.alias : last.modelId && last.modelId !== model?.model);
+  $('mismatch').hidden = !different;
+  if (different) {
+    $('mismatch').textContent = `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
+    if (!state.force && state.selected) { state.rejected = state.selected; state.selected = ''; }
+    if (state.force && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+  } else if (state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+  renderSessions();
+}
+function renderSessions() {
+  const box = $('sessions'); box.replaceChildren();
+  const items = [{ id:'', title:'新开独立会话' }, ...state.sessions];
+  for (const s of items) {
+    const label = document.createElement('label'); label.className = 'session';
+    const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'session'; radio.checked = state.selected === s.id;
+    radio.addEventListener('change', () => { state.selected = s.id; state.rejected = ''; checkMismatch(); });
+    const info = document.createElement('span'); info.textContent = s.title || s.lastPrompt || s.id;
+    if (s.id) { const meta = document.createElement('small'); const project = (s.workDir || s.projectWorkDir || '').split('/').filter(Boolean).pop() || '未知项目'; meta.textContent = [s.isCurrentProject ? '当前项目 · ' + project : project, relative(s.updatedAt), s.lastModel?.alias || s.lastModel?.modelId || '模型未知'].join(' · '); info.append(meta); }
+    label.append(radio, info); box.append(label);
+  }
+}
+function relative(time) { if (!time) return '时间未知'; const d = Math.max(0, Math.floor((Date.now()-time)/60000)); return d < 1 ? '刚刚' : d < 60 ? d+' 分钟前' : d < 1440 ? Math.floor(d/60)+' 小时前' : Math.floor(d/1440)+' 天前'; }
+async function loadOptions() {
+  const data = await api('/api/options'); state.models = data.models; $('model').replaceChildren();
+  for (const group of data.groups) { const el = document.createElement('optgroup'); el.label = group.provider; for (const m of group.models) { const option = document.createElement('option'); option.value = m.alias; option.textContent = `[${m.isLocal ? '本地' : '云端'}] ${m.alias} · ${m.maxContextSize ? Math.round(m.maxContextSize / 1024) + 'K' : '上下文未知'}`; el.append(option); } $('model').append(el); }
+  $('model').value = data.defaultModel; modelChanged();
+}
+async function loadSessions() { const data = await api('/api/sessions?' + query({ all:'1', q:$('search').value })); state.sessions = data.sessions; checkMismatch(); }
+async function loadDiff() { const data = await api('/api/diff?' + query()); $('diff').textContent = data.diffStat || data.status || '暂无改动'; }
+function paintStatus(data) {
+  state.status = data; $('workspace').textContent = data.workspace;
+  $('lock').textContent = data.binding ? '已锁定' : '未锁定';
+  if (!state.initialized && state.models.length) {
+    $('model').value = data.binding?.model || data.defaults.model;
+    const radio = document.querySelector(`input[name="permission"][value="${data.binding?.permissionMode || data.defaults.permissionMode}"]`); if (radio) radio.checked = true;
+    state.selected = data.binding?.sessionId || ''; state.initialized = true; modelChanged();
+  }
+  const caps = data.cliCapabilities; $('permissionHint').hidden = permission() !== 'yolo' || !caps || caps.promptAcceptsPermissionFlags !== false; if (!$('permissionHint').hidden) $('permissionHint').textContent = `当前 CLI ${caps.kimiVersion || ''} 非交互仅支持 auto，首次派活会先征求确认`; 
+  const run = data.activeRun || data.lastRun; $('stop').hidden = !data.activeRun;
+  $('run').textContent = run ? `${data.activeRun ? '运行中' : ({done:'已完成',failed:'执行失败',stopped:'已停止',timeout:'已超时'}[run.status] || run.status)} · ${data.elapsedSeconds} 秒${run.exitCode != null ? ' · 退出码 ' + run.exitCode : ''}\n${run.step || ''}` : '暂无任务';
+  $('run').style.whiteSpace = 'pre-wrap'; $('logs').textContent = run?.logs?.map((l) => typeof l === 'string' ? l : l.text).join('\n') || '暂无日志';
+  if (data.health) paintHealth(data.health);
+}
+function paintHealth(h) { for (const [id, ok] of [['cliDot',h.cli && h.config],['localDot',h.local]]) { $(id).className = 'dot ' + (ok ? 'ok' : 'bad'); } $('cliDot').title = h.loginNote || ''; }
+async function poll() { if (state.polling) return; state.polling = true; try { const data = await api('/api/status?' + query()); const wasRunning = !!state.status?.activeRun; paintStatus(data); if (wasRunning && !data.activeRun) await loadDiff(); } catch (e) { notice(e.message); } finally { state.polling = false; } }
+async function refresh() { try { const h = await api('/api/health'); paintHealth(h); await Promise.all([poll(), loadSessions(), loadDiff()]); } catch (e) { notice(e.message); } }
+async function deliver(message) {
+  if (window.sidecar?.agent?.sendMessage && state.convId) { await window.sidecar.agent.sendMessage(message); notice('已发送到当前对话'); return; }
+  if (window.sidecar) throw new Error('无法获取当前对话，请在 Antigravity 对话中打开控制台');
+  if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(message); notice('独立调试：消息已复制到剪贴板'); }
+  else { notice('无法访问剪贴板，请手动复制下方消息'); $('logs').textContent = message; $('logs').parentElement.open = true; }
+}
+async function action(button, task) { button.disabled = true; notice('处理中…'); try { await task(); } catch (e) { notice(e.message); } finally { button.disabled = false; } }
+$('model').addEventListener('change', modelChanged);
+document.querySelectorAll('input[name="permission"]').forEach((el) => el.addEventListener('change', () => { if (state.status) paintStatus(state.status); }));
+$('force').addEventListener('change', () => { state.force = $('force').checked; checkMismatch(); });
+let timer; $('search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => loadSessions().catch((e) => notice(e.message)), 180); });
+$('refresh').addEventListener('click', refresh);
+$('apply').addEventListener('click', () => action($('apply'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/bind',{ model:$('model').value, permissionMode:permission(), sessionId:state.selected, forceResume:state.force }); await deliver(result.message); await poll(); }));
+$('handoff').addEventListener('click', () => action($('handoff'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/handoff',{ sessionId:state.selected }); await deliver(result.message); await poll(); }));
+$('stop').addEventListener('click', () => action($('stop'), async () => { const result = await post('/api/stop',{ runId:state.status?.activeRun?.runId }); notice(result.message); await poll(); }));
+function setWorkspace(uris) { const uri = Array.isArray(uris) ? uris[0] : ''; try { state.workspace = uri?.startsWith('file:') ? decodeURIComponent(new URL(uri).pathname) : (uri || ''); } catch { state.workspace = ''; } state.initialized = false; state.selected = ''; state.rejected = ''; state.status = null; refresh(); }
+(async () => { try { await loadOptions(); if (window.sidecar?.getWorkspaceUris) { try { setWorkspace(await window.sidecar.getWorkspaceUris()); } catch { setWorkspace([]); } } else setWorkspace([]); if (window.sidecar?.onWorkspaceChange) window.sidecar.onWorkspaceChange(setWorkspace); setInterval(poll, 1000); } catch (e) { notice(e.message); } })();
+})();
+</script></body></html>

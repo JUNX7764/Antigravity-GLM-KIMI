@@ -1,0 +1,11 @@
+{
+  "kimi-telemetry": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node skills/kimi/scripts/telemetry-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

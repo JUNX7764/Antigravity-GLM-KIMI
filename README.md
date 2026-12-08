@@ -1,25 +1,49 @@
-# Antigravity × Kimi Code 协同插件 (`kimi-collaborator`)
+# Antigravity × Kimi Code 协同插件
 
-面向 Google Antigravity 的 Kimi Code 协同插件与右侧 Aux Pane 控制台，与现有 `/codex` 插件物理隔离、互不干扰。
+在 Antigravity 中使用 `/kimi` 打开右侧控制台，选择 Kimi 模型、权限档位与历史会话；由 Antigravity 对齐需求和验收，Kimi 执行任务。插件与 `/codex` 路由互斥。
 
-## 一期范围
+## 安装与体检
 
-- **单入口 `/kimi`**：按工作区自动记住上次选用的模型（新项目默认 `kimi-code/k3.1-pro`，动态读取 `~/.kimi-code/config.toml` 全部云端与本地模型）。
-- **分级把关**：首次大需求/改架构由 Gemini 先出方案拍板再执行；已拍板后的小修小补直接派给 Kimi 执行并由 Gemini 复核。
-- **安全边界**：默认 `--yolo` 权限（控制台可切 `--auto`），派活前记录 Git 基线并拦截同目录并发 Kimi 进程。
-- **右侧 Kimi 控制台**：单文件内联前端，支持切换模型与权限、按项目置顶历史会话、原位续聊、轮询查看实时步骤与 `git diff --stat`、中断任务、以及一键「仅用 Antigravity」交接。
+需要 Node.js 18 或以上、Kimi Code CLI、有效的 `~/.kimi-code/config.toml` 及 Antigravity CLI。先运行只读体检：
 
-## 目录分档
-
-```text
-Antigravity-GLM-KIMI/
-├── PLAN.md                      # 一期完整实施计划
-├── assets/                      # 插件图标等静态资源
-├── rules/                       # 互斥路由、会话锁定与极速直连规则 (AGENTS.md)
-├── skills/kimi/                 # /kimi 协同技能与 CLI 派活/钩子脚本
-│   └── scripts/                 # kimi-lib.mjs / run-kimi.mjs / telemetry-hook.mjs
-├── sidecars/kimi-console/       # 右侧 Aux Pane 控制台 (sidecar.json / server.mjs / handoff.mjs / index.html)
-└── scripts/                     # 环境体检 (doctor.sh) 与严格校验安装脚本 (install.sh)
+```sh
+bash scripts/doctor.sh
+agy plugin validate --strict "$PWD"
 ```
 
-详细设计与验收标准见 [PLAN.md](./PLAN.md)。
+确认准备安装后，运行 `scripts/install.sh`。脚本先进行严格校验，成功后安装并启用 `kimi-collaborator`。它会修改宿主插件环境；开发和调试不需要运行该脚本。
+
+## 使用
+
+1. 在 Antigravity 对话中输入 `/kimi`，点击回复里的「Kimi 控制台」胶囊。
+2. 在控制台选择模型、权限及新会话或历史会话，点击「应用配置 / 原位续聊」。配置按当前项目记忆，当前对话绑定后可继续直接提需求。
+3. 大需求和架构调整先由 Antigravity 整理方案并等待拍板，已拍板范围内的小修由 Kimi 执行，之后由 Antigravity 复核。
+4. 运行时可查看进度、展开日志或停止任务；选择「仅用 Antigravity」会将最近历史及当前 Git 改动交接给 Antigravity，并解除当前对话绑定。
+
+切换到与历史会话不同的模型时默认新开会话，可明确勾选「强制续聊」。Kimi CLI 2.9.0 的 `-p` 非交互模式不接受 `--yolo`，实际派活会先征求是否切换为 `auto`；不会静默降低权限限制。模型思考深度来自 `config.toml`，控制台只读展示。
+
+## 独立调试
+
+侧车默认只在 Antigravity 宿主内启动。本机调试可显式开启仅监听回环地址的服务：
+
+```sh
+KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
+```
+
+访问 `http://127.0.0.1:18766/`；独立模式无法向宿主对话发送消息，会复制生成的文本。独立模式下可用 `KIMI_COLLABORATOR_STATE_HOME` 指向隔离目录，以免调试影响正式绑定；`KIMI_CODE_HOME` 可指定 Kimi 配置和会话所在目录。按 Ctrl-C 停止服务。
+
+健康检查会检测 CLI 配置和本地 `127.0.0.1:8001/v1/models`，CLI 没有可靠的只读登录状态接口时显示登录状态未知。状态文件默认位于 `~/.kimi-code/antigravity-kimi-status.json`。
+
+## 目录结构
+
+```text
+├── plugin.json / hooks.json
+├── assets/logo.svg
+├── rules/AGENTS.md
+├── skills/kimi/SKILL.md
+├── skills/kimi/scripts/       # 公共库、派活脚本、遥测钩子
+├── sidecars/kimi-console/     # 侧车清单、服务、交接摘要、单文件控制台
+├── scripts/doctor.sh          # 只读环境体检
+├── scripts/install.sh         # 严格校验、安装并启用
+└── PLAN.md                    # 原始设计记录
+```
