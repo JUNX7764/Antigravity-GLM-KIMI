@@ -53,6 +53,101 @@ bash scripts/install.sh
 5. 运行中在「任务与对话」看进度、展开日志或停止任务，在「改动 Diff」看本次改动。
 6. 说「仅用 Antigravity」或「结束协同」解除绑定；想换项目或模型就再敲一次 `/kimi`。
 
+## 工作原理
+
+一句话：Antigravity 管「做什么、做得对不对」，Kimi Code CLI 管「怎么做」。两边不直接对话，而是通过一个派活脚本和一份本地状态文件交接，所以任何一方重启或被中断，都不会丢任务。
+
+### 总体架构
+
+```mermaid
+flowchart LR
+    U(["用户"]) -->|"/kimi"| AGY["Antigravity 对话"]
+    AGY -.->|"读取"| RULE["规则 + 技能<br/>何时介入、怎么分工"]
+    U -->|"点开右侧面板"| SC["Kimi 控制台<br/>本地侧车服务"]
+    SC -->|"绑定 / 停止"| RUN["派活脚本<br/>run-kimi.mjs"]
+    AGY -->|"派活 / 查状态"| RUN
+    RUN ==>|"独立进程组启动"| KIMI["Kimi Code CLI"]
+    RUN <-->|"读写"| ST[("状态文件<br/>绑定 · 任务 · 项目记忆")]
+    SC -->|"只读"| ST
+    KIMI -->|"写"| SESS[("Kimi 会话记录")]
+    SC -->|"只读预览"| SESS
+    HOOK["PreInvocation 钩子"] -->|"任务完成时<br/>注入一行播报"| AGY
+    HOOK -->|"读"| ST
+```
+
+三个要点：
+
+- **状态文件是唯一的共享数据源**。控制台、派活脚本、钩子互不直接通信，各自读写同一个文件（临时文件加 rename 原子写，带文件锁）。
+- **控制台不含业务逻辑**。它点「应用配置」「停止」时，调用的就是命令行里同一个派活脚本，界面和命令行行为一致。
+- **Kimi 在独立进程组里运行，输出写日志文件而不是管道**。派活脚本被结束后 Kimi 仍会跑完，之后用状态查询补采结果。
+
+### 核心流程：从 `/kimi` 到验收
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant A as Antigravity
+    participant C as 控制台
+    participant R as 派活脚本
+    participant K as Kimi CLI
+    U->>A: /kimi
+    A-->>U: 回复带控制台入口
+    U->>C: 选模型、权限、思考档位、历史会话
+    C->>R: bind
+    R-->>C: 绑定写入状态文件
+    C->>A: 「已同步」消息，对话自动锁定
+    Note over A: 大需求先出方案，等用户拍板
+    A->>R: run（任务指令）
+    R->>K: 启动并跟踪日志
+    K-->>R: 改代码、自测
+    R-->>A: 退出码、改动文件、diff 统计、最终回复
+    A-->>U: 复核后汇报：做了什么、动了哪里、稳不稳
+```
+
+Antigravity 对需求分三档处理：首次大需求、跨模块和架构调整，先出方案并**停下等拍板，拍板前不会派活**；已拍板范围内的小修，直接派给 Kimi 再复核；本地写作模型则先定好大纲和素材，一次性交付。
+
+### 派活路径：run 之前的 6 道关卡
+
+`run-kimi.mjs run` 启动 Kimi 之前，会依次过下面这些检查。任何一关不过，都以退出码 `3` 返回 `blocked.code`，Kimi 不会被启动。
+
+```mermaid
+flowchart TD
+    S(["run 收到任务"]) --> G1{"模型存在？<br/>没传则用对话绑定"}
+    G1 -->|"否"| B1["MODEL_REQUIRED<br/>MODEL_NOT_FOUND"]
+    G1 -->|"是"| G2{"权限档位可用？<br/>CLI 不支持 yolo 时"}
+    G2 -->|"否"| B2["PERMISSION_UNSUPPORTED<br/>需先征得用户同意"]
+    G2 -->|"是"| G3{"续聊的会话<br/>和目标模型一致？"}
+    G3 -->|"不一致"| N1["自动新开会话防串台"]
+    G3 -->|"一致"| G4
+    N1 --> G4{"同工作区<br/>已有 Kimi 进程？"}
+    G4 -->|"是"| B3["CONCURRENT_KIMI"]
+    G4 -->|"否"| P1["记录 Git 基线<br/>同步思考档位到 config.toml"]
+    P1 --> P2["加锁登记任务<br/>并发再核对一次"]
+    P2 --> P3["启动 Kimi<br/>独立进程组，输出写日志"]
+    P3 --> P4["每 250ms 跟踪日志<br/>400ms 节流落盘进度"]
+    P4 --> P5["收口：退出码、耗时<br/>git status、diff、改动文件"]
+    P5 --> E(["输出 JSON，Antigravity 复核"])
+```
+
+实际执行的命令形如：
+
+```text
+kimi [-S <会话ID>] -m <模型> [--auto] -p "<任务指令>" --output-format stream-json
+```
+
+这套设计解决的是四类实际问题：
+
+| 问题 | 做法 |
+| --- | --- |
+| 两个 Agent 同时改一个目录 | 派活前扫描进程，登记任务时在锁内再核对一次，含上下级目录 |
+| 云端和本地模型的会话串台 | 对比会话上次用的模型，不一致就新开会话，确认要续聊才勾「强制续聊」 |
+| 等待被取消导致任务丢失 | Kimi 独立运行，日志落文件，下次调用按日志补采结果 |
+| 不知道 Kimi 到底改了什么 | 派活前后各取一次 Git 快照，对比得出本次改动的文件，已有未提交改动的文件被再改也能识别 |
+
+### 更多细节
+
+完整的实现方案、状态文件结构、API 路由、一键升级流程和安全设计，见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)。
+
 ## 思考档位与权限机制
 
 **权限档位默认是 `auto`**（全自动，不拦截高危动作）。另一个档位是 `yolo`（常规修改自动执行，高危动作拦截）。
@@ -123,6 +218,7 @@ node --test tests/*.test.mjs
 ├── plugin.json                     插件清单：名称、显示名、版本、建议提示词
 ├── hooks.json                      只注册 PreInvocation 遥测钩子
 ├── assets/logo.svg
+├── docs/IMPLEMENTATION.md          完整实现方案与逻辑路径
 ├── rules/AGENTS.md                 /kimi 的触发、单会话锁定与退出规则
 ├── skills/kimi/SKILL.md            协同流程说明：绑定、把关、派活、复核
 ├── skills/kimi/scripts/
