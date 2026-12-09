@@ -832,3 +832,26 @@ test('思考档位 medium 按钮显示为 med，提交给 /api/bind 的仍是原
   assert.equal(posts.at(-1).effort, 'medium');
   assert.equal(posts.at(-1).model, mediumModel.alias);
 });
+
+test('旧版侧车返回非 JSON（如纯文本 404）时给出易懂提示，不把 JSON 解析报错甩给用户', async (t) => {
+  if (!process.env.PLAYWRIGHT_CORE || !process.env.CHROME_PATH) return t.skip('set PLAYWRIGHT_CORE and CHROME_PATH to run browser regression');
+  const { chromium } = await import(process.env.PLAYWRIGHT_CORE);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript((workspace) => { window.sidecar = { conversationId: 'ui-legacy-sidecar', getWorkspaceUris: async () => [new URL('file://' + workspace).href], fetch: window.fetch.bind(window), agent: { sendMessage: async () => {} } }; }, current);
+  // 旧版侧车不认识 /api/update*：一律回纯文本 404
+  await page.route(/\/api\/update/, (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' }));
+  await page.goto(base);
+  await page.waitForFunction(() => document.getElementById('workspace').textContent.startsWith('当前工作目录：'));
+
+  // 后台静默检查失败不能弹任何提示
+  assert.equal(await page.locator('#updateDialog').evaluate((d) => d.open), false);
+  assert.equal(await page.locator('#notice').textContent(), '');
+
+  await page.locator('#versionTrigger').click();
+  await page.waitForSelector('#updateRetry', { timeout: 5000 });
+  const text = await page.locator('#updateBody').textContent();
+  assert.match(text, /控制台后台尚未重启加载新版接口，请重启 Antigravity 或重载插件后再试/);
+  assert.doesNotMatch(text, /Unexpected token|is not valid JSON|SyntaxError/);
+});

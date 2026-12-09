@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
+import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
+import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
 import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runner = path.resolve(here, '../../skills/kimi/scripts/run-kimi.mjs');
+const updater = path.resolve(here, '../../skills/kimi/scripts/update-plugin.mjs');
 let healthCache = null;
 let capabilityCache = null;
 const config = () => lib.parseKimiConfig();
@@ -309,20 +312,89 @@ function sessionPreview(p) {
   };
 }
 
-const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/healthz': ['GET', () => ({ ok: true })] };
+// ---------------------------------------------------------------------------
+// 版本更新：静默检查（24 小时缓存）+ 手动强刷 + 脱离进程组的一键升级
+// ---------------------------------------------------------------------------
+
+function currentPluginVersion() {
+  return updateCheck.readPluginManifest()?.version || '';
+}
+
+/** 仍在运行中的 Kimi 任务（先收口「监督进程已退出」的遗留任务，避免误判成忙）。 */
+function busyKimiRuns() {
+  let state = lib.readStatus();
+  if (lib.activeRuns(state).some((r) => { const pid = r.supervisorPid || r.pid; return !pid || !lib.isPidAlive(pid); })) {
+    lib.reconcileRuns();
+    state = lib.readStatus();
+  }
+  return lib.activeRuns(state).filter((r) => { const pid = r.supervisorPid || r.pid; return !pid || lib.isPidAlive(pid); });
+}
+
+// 后台自动检查走缓存、失败静默；用户点版本号时带 force=1 强刷
+async function update(p) {
+  const result = await updateCheck.checkForUpdate({ force: yes(p.force) });
+  return { ok: true, ...result, updateState: updatePlugin.collapseStaleStatus() };
+}
+
+async function updateStart(p) {
+  const busy = busyKimiRuns();
+  if (busy.length) {
+    const error = new Error('当前有 Kimi 任务正在运行，请等待完成或停止后再升级');
+    error.status = 409;
+    error.data = { busy: busy.map((r) => ({ runId: r.runId, workspace: r.workspace })) };
+    throw error;
+  }
+  const running = updatePlugin.collapseStaleStatus();
+  if (updatePlugin.isUpdateRunning(running)) return { ok: true, alreadyRunning: true, state: running };
+
+  const check = await updateCheck.checkForUpdate({ force: true });
+  if (check.error) throw new Error(`无法获取最新版本信息：${check.error}`);
+  const wanted = String(p.targetVersion || '').trim().replace(/^v/i, '');
+  const target = wanted || check.latestVersion;
+  if (!target) throw new Error('没有可升级的版本');
+  if (!updateCheck.isVersionNewer(target, check.currentVersion)) throw new Error(`目标版本 v${target} 不高于当前版本 v${check.currentVersion || '未知'}`);
+  if (check.latestVersion && target !== check.latestVersion) throw new Error('目标版本与最新版本不一致，请重新检查后再升级');
+  const downloadUrl = String(p.downloadUrl || check.downloadUrl || '').trim();
+  const sha256Url = String(p.sha256Url || check.sha256Url || '').trim();
+  if (!downloadUrl) throw new Error('缺少下载地址');
+  if (!updatePlugin.isAllowedUpdateUrl(downloadUrl) || (sha256Url && !updatePlugin.isAllowedUpdateUrl(sha256Url))) throw new Error('下载地址不在允许的域名白名单内');
+
+  // 脱离当前进程组：侧车重启或面板关闭都不会打断升级；升级脚本自己写状态文件
+  const args = [updater, '--target', target, '--url', downloadUrl];
+  if (sha256Url) args.push('--sha256', sha256Url);
+  const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', env: process.env });
+  child.unref();
+  const state = updatePlugin.patchUpdateStatus({
+    status: 'running', stage: 'preparing', message: '正在启动升级进程…', fromVersion: check.currentVersion,
+    targetVersion: target, pid: child.pid, startedAt: Date.now(), finishedAt: null, error: '',
+  });
+  return { ok: true, state };
+}
+
+function updateStatus() {
+  return { ok: true, state: updatePlugin.collapseStaleStatus(), currentVersion: currentPluginVersion() };
+}
+
+const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/update': ['GET', update], '/api/update/start': ['POST', updateStart], '/api/update/status': ['GET', updateStatus], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/healthz': ['GET', () => ({ ok: true })] };
 
 // 前端拆成 index.html / console.css / console.js 三个文件，这里读模板并内联成单文件，
 // 宿主只注册 app.page('/', html)，独立调试也只需要一次 GET / 就能渲染。
 const readAsset = (name) => fs.readFileSync(path.join(here, name), 'utf8');
 const CSS_PLACEHOLDER = '/*__CONSOLE_CSS__*/';
 const JS_PLACEHOLDER = '/*__CONSOLE_JS__*/';
+const VERSION_PLACEHOLDER = '__PLUGIN_VERSION__';
 function html() {
   const template = readAsset('index.html');
   if (!template.includes(CSS_PLACEHOLDER) || !template.includes(JS_PLACEHOLDER)) throw new Error('前端模板缺少内联占位符');
   // 用回调返回替换内容：直接传字符串会把 CSS/JS 里的 $&、$$ 当成替换模式转义掉
-  return template.replace(CSS_PLACEHOLDER, () => readAsset('console.css')).replace(JS_PLACEHOLDER, () => readAsset('console.js'));
+  return template
+    .replace(CSS_PLACEHOLDER, () => readAsset('console.css'))
+    .replace(JS_PLACEHOLDER, () => readAsset('console.js'))
+    .replace(VERSION_PLACEHOLDER, () => currentPluginVersion() || '—');
 }
-async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ...e.data, ok: false, error: e.message, ...(e.data ? { data: e.data } : {}) }; } }
+// handler 抛出时把 HTTP 状态码一并带出去（例如升级被运行中任务拦截的 409）。
+// 用 httpStatus 而不是 status：正常结果里 status 是 git status 文本，不能拿来当状态码。
+async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ...e.data, ok: false, error: e.message, ...(e.status ? { httpStatus: e.status } : {}), ...(e.data ? { data: e.data } : {}) }; } }
 async function start() {
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp } = await import('sidecar_sdk');
@@ -341,7 +413,7 @@ async function start() {
       let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 65536) throw new Error('请求过大'); }
       const p = { ...Object.fromEntries(url.searchParams), ...(raw ? JSON.parse(raw) : {}) };
       const result = await safe(route[1], p);
-      res.writeHead(result.ok === false ? 400 : 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(result));
+      res.writeHead(result.httpStatus || (result.ok === false ? 400 : 200), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(result));
     } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: e.message })); }
   });
   server.listen(Number(process.env.PORT || 18766), '127.0.0.1', () => console.error('[kimi-console] 本地调试服务已启动'));

@@ -21,6 +21,10 @@
       <span id="lock" class="badge" data-tone="idle">未锁定</span>
     </div>
     <div class="topbar-side topbar-right">
+      <button id="versionTrigger" class="btn btn-quiet version-button" type="button" aria-haspopup="dialog" aria-label="插件版本，点击检查更新">
+        <span id="versionText" class="tabular">v__PLUGIN_VERSION__</span>
+        <i id="versionDot" class="version-dot" hidden></i>
+      </button>
       <button id="healthTrigger" class="btn btn-quiet" type="button" popovertarget="healthPopover">
         <i id="healthDot" class="dot"></i><span>环境</span>
       </button>
@@ -275,6 +279,17 @@
       <button class="btn" type="submit" value="cancel" autofocus>继续运行</button>
       <button id="stopConfirm" class="btn btn-danger" type="submit" value="stop">停止任务</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="updateDialog" class="dialog" closedby="any" aria-labelledby="updateTitle">
+  <form method="dialog" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="updateTitle">版本更新</h2>
+      <button class="btn btn-quiet" type="submit" value="close">关闭</button>
+    </div>
+    <div id="updateBody" class="dialog-body stack"></div>
+    <div id="updateFoot" class="dialog-foot"></div>
   </form>
 </dialog>
 

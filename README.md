@@ -1,6 +1,6 @@
 # Antigravity × Kimi Code 协同插件
 
-kimi-collaborator v0.1.1。让 Antigravity 和 Kimi Code CLI 在同一个窗口里分工干活：Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿、现场自测。在 Antigravity 对话里敲 `/kimi`，右侧就会打开 Kimi 控制台。
+kimi-collaborator v0.1.2。让 Antigravity 和 Kimi Code CLI 在同一个窗口里分工干活：Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿、现场自测。在 Antigravity 对话里敲 `/kimi`，右侧就会打开 Kimi 控制台。
 
 ## 核心特性
 
@@ -12,6 +12,7 @@ kimi-collaborator v0.1.1。让 Antigravity 和 Kimi Code CLI 在同一个窗口�
 - **一键切回「仅用 Antigravity」**。点底部按钮或直接说这句话，插件会把最近的历史进展和当前 Git 改动整理成一段交接文本发给 Antigravity，并解除当前对话的绑定。
 - **任务不会因为等待被取消而丢**。Kimi 在独立进程组里运行，输出写日志文件；即使这次等待被结束，Kimi 仍会跑完，之后用状态查询补采结果。
 - **零 npm 依赖**。插件脚本只用 Node 内置模块，装好 Node 就能跑。
+- **低调的版本更新提示**。顶栏常驻版本号按钮，后台每 24 小时静默查一次 GitHub，有新版本只在按钮右上角挂一个 6px 小点，不弹窗打扰。点版本号才会打开弹窗并强制检查：有新版本时展示「当前 → 最新」与更新说明，点「立即升级」就在弹窗里看进度（准备 → 下载 → 校验 → 安装）。升级由脱离当前进程组的独立脚本执行，侧车重启不会打断；安装失败自动回滚旧插件。有 Kimi 任务在跑时会拒绝升级。
 
 ## 环境要求
 
@@ -101,6 +102,12 @@ KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
 | `KIMI_CODE_HOME` | Kimi 配置与会话所在目录 |
 | `KIMI_BIN` | 指定 `kimi` 可执行文件路径 |
 | `KIMI_LOCAL_ENDPOINT` | 体检脚本探测的本地模型端点 |
+| `KIMI_UPDATE_REPO` | 更新检查的目标仓库，默认 `JUNX7764/Antigravity-GLM-KIMI` |
+| `KIMI_UPDATE_API_BASE` | 更新检查的 API 基址，默认 `https://api.github.com` |
+| `KIMI_UPDATE_ARCHIVE_BASE` | 归档包基址，默认 `https://github.com` |
+| `KIMI_UPDATE_CHECK` | 设为 `0` 关闭后台自动检查（手动点版本号仍可检查） |
+| `KIMI_PLUGIN_INSTALL_DIR` | 已安装插件目录，默认 `~/.gemini/config/plugins/kimi-collaborator` |
+| `KIMI_UPDATE_AGY_BIN` | 指定升级时使用的 `agy` 可执行文件路径 |
 
 回归测试用 Node 自带测试运行器：
 
@@ -108,7 +115,7 @@ KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
 node --test tests/*.test.mjs
 ```
 
-共 39 个用例；其中浏览器回归用例需要同时设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，没设置时自动跳过。
+共 60 个用例；其中浏览器回归用例需要同时设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，没设置时自动跳过。
 
 ## 目录结构
 
@@ -121,6 +128,8 @@ node --test tests/*.test.mjs
 ├── skills/kimi/scripts/
 │   ├── kimi-lib.mjs                公共库：config.toml 解析、状态文件、Git 快照、会话读取、并发检测
 │   ├── run-kimi.mjs                派活脚本：bind / run / stop / status / show-session
+│   ├── update-check.mjs            版本更新检查：semver 比较、Releases/Tags、24 小时缓存
+│   ├── update-plugin.mjs           就地一键升级：白名单校验、SHA256、备份与失败回滚
 │   └── telemetry-hook.mjs          PreInvocation 钩子
 ├── sidecars/kimi-console/
 │   ├── sidecar.json                侧车清单：node server.mjs，界面挂在右侧面板
@@ -134,6 +143,7 @@ node --test tests/*.test.mjs
 ├── tests/
 │   ├── kimi-lib.test.mjs
 │   ├── kimi-run.test.mjs
+│   ├── kimi-update.test.mjs
 │   └── kimi-console.test.mjs
 └── .gitignore
 ```

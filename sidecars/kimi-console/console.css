@@ -1314,6 +1314,60 @@
     font-size: 0.75rem;
   }
 
+  /* ---------------------------------------------------------- version */
+  /* 顶栏常驻版本号按钮：有新版本时只在右上角挂一个 6px 提示点，平时不弹窗 */
+  .version-button {
+    position: relative;
+    padding-inline: var(--s-2);
+    color: var(--c-ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .version-dot {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--c-warn);
+  }
+
+  .update-versions {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--s-2);
+    font-size: 0.8125rem;
+    font-weight: 600;
+  }
+
+  .update-versions .muted {
+    font-weight: 400;
+  }
+
+  .update-notes {
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--s-2);
+    background: var(--c-hover);
+    border-radius: var(--r-control);
+    font-size: 0.75rem;
+    color: var(--c-ink-2);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .update-link {
+    color: var(--c-ink);
+  }
+
+  .update-stage {
+    font-size: 0.75rem;
+    color: var(--c-ink-3);
+  }
+
   /* -------------------------------------------------------------- dialog */
   .dialog {
     width: min(520px, calc(100vw - 24px));
