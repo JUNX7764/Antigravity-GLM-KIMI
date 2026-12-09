@@ -1,6 +1,6 @@
 # Antigravity × Kimi Code 协同插件
 
-kimi-collaborator v0.1.0。让 Antigravity 和 Kimi Code CLI 在同一个窗口里分工干活：Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿、现场自测。在 Antigravity 对话里敲 `/kimi`，右侧就会打开 Kimi 控制台。
+kimi-collaborator v0.1.1。让 Antigravity 和 Kimi Code CLI 在同一个窗口里分工干活：Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿、现场自测。在 Antigravity 对话里敲 `/kimi`，右侧就会打开 Kimi 控制台。
 
 ## 核心特性
 

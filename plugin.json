@@ -2,7 +2,7 @@
   "name": "kimi-collaborator",
   "displayName": "Antigravity × Kimi Code 协同 (/kimi)",
   "description": "让 Gemini (Antigravity) 聊需求、定方案、把关，Kimi Code 改代码、写初稿、跑测试。平时不打扰，敲 /kimi 即可在右侧控制台按项目选择云端或本地模型，并接续 Kimi 老项目与历史对话（也可选择「仅用 Antigravity」，导入 Kimi 历史并转交 Antigravity 继续），一个窗口搞定。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/kimi",

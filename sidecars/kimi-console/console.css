@@ -342,11 +342,14 @@
     }
   }
 
-  /* 宽面板态：配置与会话拆成左右双栏，右侧会话标题给更宽的列 */
+  /* 宽面板态：配置与会话拆成左右双栏，右侧会话卡片向下吃满剩余高度 */
   @container shell (min-width: 500px) {
     .panel-split {
       grid-template-columns: minmax(210px, 0.85fr) minmax(0, 1.15fr);
+      grid-template-rows: minmax(0, 1fr);
       align-items: start;
+      height: 100%;
+      min-height: 380px;
     }
   }
 }
@@ -1011,9 +1014,44 @@
   .sessions {
     display: grid;
     gap: var(--s-1);
-    max-height: 280px;
+    align-content: start;
+    max-height: clamp(280px, 50dvh, 520px);
     overflow-y: auto;
     overscroll-behavior: contain;
+  }
+
+  @container shell (min-width: 500px) {
+    #sessionCard[open] {
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      min-height: 0;
+    }
+
+    #sessionCard[open]::details-content {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #sessionCard[open] > .details-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #sessionCard[open] > .details-body > :not(.sessions) {
+      flex: none;
+    }
+
+    #sessionCard[open] .sessions {
+      flex: 1 1 auto;
+      min-height: 0;
+      max-height: none;
+    }
   }
 
   .session-group {
