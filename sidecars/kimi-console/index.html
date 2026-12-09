@@ -6,14 +6,14 @@
 </style></head><body>
 <header><h1>Kimi 控制台</h1><span id="lock" class="badge">未锁定</span></header>
 <section class="card" aria-label="配置与健康状态"><div class="row between"><strong>配置与健康</strong><button id="refresh" class="icon" aria-label="刷新状态">刷新</button></div><div class="row health muted"><span><i id="cliDot" class="dot"></i>Kimi 配置 / CLI</span><span><i id="localDot" class="dot"></i>本地 8001</span></div><label class="field" for="model">模型</label><select id="model"></select><label class="field">权限档位</label><div class="segment" role="radiogroup" aria-label="权限档位"><label><input type="radio" name="permission" value="yolo" checked>yolo</label><label><input type="radio" name="permission" value="auto">auto</label></div><p id="permissionHint" class="hint" hidden>当前 CLI 2.9.0 非交互仅支持 auto，首次派活会先征求确认</p><p id="effort" class="hint"></p></section>
-<section class="card"><details open><summary>项目与历史会话</summary><p id="workspace" class="hint">正在获取工作区…</p><label class="field" for="search">搜索会话</label><input id="search" type="search" placeholder="搜索标题、项目或会话"><div id="sessions" class="sessions" role="radiogroup" aria-label="选择历史会话"></div><p id="mismatch" class="hint warning" hidden></p><label class="force"><input id="force" type="checkbox"> 强制续聊</label></details></section>
+<section class="card"><details open><summary>项目与历史会话</summary><p id="workspace" class="hint">正在获取工作区…</p><label class="field" for="search">搜索会话</label><input id="search" type="search" placeholder="搜索标题、项目或会话"><label class="force"><input id="showAll" type="checkbox"> 显示其他项目会话</label><div id="sessions" class="sessions" role="radiogroup" aria-label="选择历史会话"></div><p id="sessionDirHint" class="hint warning" hidden></p><p id="mismatch" class="hint warning" hidden></p><label class="force"><input id="force" type="checkbox"> 强制续聊</label></details></section>
 <section class="card" aria-label="任务状态"><div class="row between"><h2>任务状态与改动</h2><button id="stop" class="danger" hidden>停止任务</button></div><div id="run" class="status-line muted">暂无任务</div><details><summary>完整日志</summary><pre id="logs">暂无日志</pre></details><details open><summary>改动摘要</summary><pre id="diff">暂无改动</pre></details></section>
 <footer class="footer"><button id="apply" class="primary">应用配置 / 原位续聊</button><button id="handoff">仅用 Antigravity</button><div id="notice" class="notice" role="status" aria-live="polite"></div></footer>
 <script>
 (() => {
 'use strict';
 const $ = (id) => document.getElementById(id);
-const state = { workspace: '', convId: window.sidecar?.conversationId ? 'conv-' + window.sidecar.conversationId : (window.sidecar ? '' : 'conv-standalone-debug'), models: [], sessions: [], selected: '', rejected: '', force: false, initialized: false, status: null, polling: false };
+const state = { workspace: '', convId: window.sidecar?.conversationId ? 'conv-' + window.sidecar.conversationId : (window.sidecar ? '' : 'conv-standalone-debug'), models: [], sessions: [], knownSessions: new Map(), selected: '', rejected: '', force: false, initialized: false, status: null, polling: false };
 const notice = (text) => { $('notice').textContent = text || ''; };
 async function api(route, options = {}) {
   const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window);
@@ -31,7 +31,7 @@ function modelChanged() {
   checkMismatch();
 }
 function checkMismatch() {
-  const session = state.sessions.find((s) => s.id === (state.selected || state.rejected));
+  const session = state.knownSessions.get(state.selected || state.rejected);
   const last = session?.lastModel;
   const model = state.models.find((m) => m.alias === $('model').value);
   const different = last?.known && (last.alias ? last.alias !== model?.alias : last.modelId && last.modelId !== model?.model);
@@ -41,6 +41,12 @@ function checkMismatch() {
     if (!state.force && state.selected) { state.rejected = state.selected; state.selected = ''; }
     if (state.force && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
   } else if (state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+  const selectedSession = state.knownSessions.get(state.selected);
+  const dir = selectedSession?.workDir || selectedSession?.projectWorkDir || '';
+  const invalid = !!selectedSession && !selectedSession.workDirExists;
+  $('sessionDirHint').hidden = !invalid && (!selectedSession || selectedSession.isCurrentProject);
+  $('sessionDirHint').textContent = invalid ? `所选会话的工作目录无效或不存在：${dir || '未知目录'}，无法绑定或交接。` : `将绑定或交接至该会话目录：${dir}`;
+  $('apply').disabled = invalid; $('handoff').disabled = invalid;
   renderSessions();
 }
 function renderSessions() {
@@ -61,7 +67,17 @@ async function loadOptions() {
   for (const group of data.groups) { const el = document.createElement('optgroup'); el.label = group.provider; for (const m of group.models) { const option = document.createElement('option'); option.value = m.alias; option.textContent = `[${m.isLocal ? '本地' : '云端'}] ${m.alias} · ${m.maxContextSize ? Math.round(m.maxContextSize / 1024) + 'K' : '上下文未知'}`; el.append(option); } $('model').append(el); }
   $('model').value = data.defaultModel; modelChanged();
 }
-async function loadSessions() { const data = await api('/api/sessions?' + query({ all:'1', q:$('search').value })); state.sessions = data.sessions; checkMismatch(); }
+let sessionRequest = 0;
+async function loadSessions(clearMissing = false) {
+  const request = ++sessionRequest;
+  const data = await api('/api/sessions?' + query({ all:$('showAll').checked ? '1' : '0', q:$('search').value }));
+  if (request !== sessionRequest) return;
+  state.sessions = data.sessions;
+  for (const session of data.sessions) state.knownSessions.set(session.id, session);
+  if (clearMissing || !$('showAll').checked) { if (state.selected && !state.sessions.some((s) => s.id === state.selected)) state.selected = ''; if (state.rejected && !state.sessions.some((s) => s.id === state.rejected)) state.rejected = ''; }
+  checkMismatch();
+}
+function targetWorkspace() { const s = state.knownSessions.get(state.selected); return s ? (s.workDir || s.projectWorkDir) : state.workspace; }
 async function loadDiff() { const data = await api('/api/diff?' + query()); $('diff').textContent = data.diffStat || data.status || '暂无改动'; }
 function paintStatus(data) {
   state.status = data; $('workspace').textContent = data.workspace;
@@ -78,24 +94,35 @@ function paintStatus(data) {
   if (data.health) paintHealth(data.health);
 }
 function paintHealth(h) { for (const [id, ok] of [['cliDot',h.cli && h.config],['localDot',h.local]]) { $(id).className = 'dot ' + (ok ? 'ok' : 'bad'); } $('cliDot').title = h.loginNote || ''; }
-async function poll() { if (state.polling) return; state.polling = true; try { const data = await api('/api/status?' + query()); const wasRunning = !!state.status?.activeRun; paintStatus(data); if (wasRunning && !data.activeRun) await loadDiff(); } catch (e) { notice(e.message); } finally { state.polling = false; } }
-async function refresh() { try { const h = await api('/api/health'); paintHealth(h); await Promise.all([poll(), loadSessions(), loadDiff()]); } catch (e) { notice(e.message); } }
+async function poll() { if (document.hidden || state.polling) return; state.polling = true; try { const data = await api('/api/status?' + query()); const wasRunning = !!state.status?.activeRun; paintStatus(data); if (wasRunning && !data.activeRun) await loadDiff(); } catch (e) { notice(e.message); } finally { state.polling = false; schedulePoll(state.status?.activeRun ? 1000 : 5000); } }
+async function refresh() { try { const h = await api('/api/health'); paintHealth(h); await poll(); await Promise.all([loadSessions(), loadDiff()]); } catch (e) { notice(e.message); } }
 async function deliver(message) {
   if (window.sidecar?.agent?.sendMessage && state.convId) { await window.sidecar.agent.sendMessage(message); notice('已发送到当前对话'); return; }
   if (window.sidecar) throw new Error('无法获取当前对话，请在 Antigravity 对话中打开控制台');
   if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(message); notice('独立调试：消息已复制到剪贴板'); }
   else { notice('无法访问剪贴板，请手动复制下方消息'); $('logs').textContent = message; $('logs').parentElement.open = true; }
 }
-async function action(button, task) { button.disabled = true; notice('处理中…'); try { await task(); } catch (e) { notice(e.message); } finally { button.disabled = false; } }
+async function action(button, task) { button.disabled = true; notice('处理中…'); try { await task(); } catch (e) { notice(e.message); } finally { button.disabled = false; checkMismatch(); } }
 $('model').addEventListener('change', modelChanged);
 document.querySelectorAll('input[name="permission"]').forEach((el) => el.addEventListener('change', () => { if (state.status) paintStatus(state.status); }));
 $('force').addEventListener('change', () => { state.force = $('force').checked; checkMismatch(); });
 let timer; $('search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => loadSessions().catch((e) => notice(e.message)), 180); });
+$('showAll').addEventListener('change', () => {
+  if (!$('showAll').checked) {
+    for (const key of ['selected', 'rejected']) if (state[key] && !state.knownSessions.get(state[key])?.isCurrentProject) state[key] = '';
+    state.sessions = state.sessions.filter((session) => session.isCurrentProject);
+    checkMismatch();
+  }
+  loadSessions(!$('showAll').checked).catch((e) => notice(e.message));
+});
 $('refresh').addEventListener('click', refresh);
-$('apply').addEventListener('click', () => action($('apply'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/bind',{ model:$('model').value, permissionMode:permission(), sessionId:state.selected, forceResume:state.force }); await deliver(result.message); await poll(); }));
-$('handoff').addEventListener('click', () => action($('handoff'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/handoff',{ sessionId:state.selected }); await deliver(result.message); await poll(); }));
+$('apply').addEventListener('click', () => action($('apply'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/bind',{ workspace:targetWorkspace(), model:$('model').value, permissionMode:permission(), sessionId:state.selected, forceResume:state.force }); await deliver(result.message); await poll(); }));
+$('handoff').addEventListener('click', () => action($('handoff'), async () => { if (!state.convId) throw new Error('无法获取当前对话 ID'); if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目'); const result = await post('/api/handoff',{ workspace:targetWorkspace(), sessionId:state.selected }); await deliver(result.message); await poll(); }));
 $('stop').addEventListener('click', () => action($('stop'), async () => { const result = await post('/api/stop',{ runId:state.status?.activeRun?.runId }); notice(result.message); await poll(); }));
-function setWorkspace(uris) { const uri = Array.isArray(uris) ? uris[0] : ''; try { state.workspace = uri?.startsWith('file:') ? decodeURIComponent(new URL(uri).pathname) : (uri || ''); } catch { state.workspace = ''; } state.initialized = false; state.selected = ''; state.rejected = ''; state.status = null; refresh(); }
-(async () => { try { await loadOptions(); if (window.sidecar?.getWorkspaceUris) { try { setWorkspace(await window.sidecar.getWorkspaceUris()); } catch { setWorkspace([]); } } else setWorkspace([]); if (window.sidecar?.onWorkspaceChange) window.sidecar.onWorkspaceChange(setWorkspace); setInterval(poll, 1000); } catch (e) { notice(e.message); } })();
+function setWorkspace(uris) { const uri = Array.isArray(uris) ? uris[0] : ''; try { state.workspace = uri?.startsWith('file:') ? decodeURIComponent(new URL(uri).pathname) : (uri || ''); } catch { state.workspace = ''; } state.initialized = false; state.selected = ''; state.rejected = ''; state.status = null; state.knownSessions.clear(); refresh(); }
+let pollTimer;
+function schedulePoll(delay) { clearTimeout(pollTimer); if (!document.hidden) pollTimer = setTimeout(poll, delay); }
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(pollTimer); else schedulePoll(0); });
+(async () => { try { await loadOptions(); if (window.sidecar?.getWorkspaceUris) { try { setWorkspace(await window.sidecar.getWorkspaceUris()); } catch { setWorkspace([]); } } else setWorkspace([]); if (window.sidecar?.onWorkspaceChange) window.sidecar.onWorkspaceChange(setWorkspace); schedulePoll(0); } catch (e) { notice(e.message); } })();
 })();
 </script></body></html>

@@ -459,8 +459,8 @@ async function cmdRun(options, positionals) {
   if (sessionId) {
     const session = findSession(sessionId);
     if (!session) return blocked("SESSION_NOT_FOUND", `找不到会话 ${sessionId}`, "请用 show-session 核对会话 ID，或去掉 --session 新开会话。");
-    if (!sameDir(session.workDir, workspace)) {
-      return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || "未知目录"}，与目标工作区 ${workspace} 不一致`, "kimi -S 只能在会话原目录续聊：请改到该目录派活，或去掉 --session 新开会话。");
+    if (!sameDir(session.workDir || session.projectWorkDir, workspace)) {
+      return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || session.projectWorkDir || "未知目录"}，与目标工作区 ${workspace} 不一致`, "kimi -S 只能在会话原目录续聊：请改到该目录派活，或去掉 --session 新开会话。");
     }
     const compat = checkSessionModelCompat(findSessionDir(sessionId), model.alias, config);
     if (compat.ok) {
@@ -953,8 +953,8 @@ function cmdBind(options, positionals) {
     sessionId = str(options.session).trim();
     const session = findSession(sessionId);
     if (!session) return blocked("SESSION_NOT_FOUND", `找不到会话 ${sessionId}`, "请核对会话 ID，或去掉 --session 表示新开会话。");
-    if (!sameDir(session.workDir, workspace)) {
-      return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || "未知目录"}，与工作区 ${workspace} 不一致`, "请改用会话所属目录作为工作区。");
+    if (!sameDir(session.workDir || session.projectWorkDir, workspace)) {
+      return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || session.projectWorkDir || "未知目录"}，与工作区 ${workspace} 不一致`, "请改用会话所属目录作为工作区。");
     }
     const compat = checkSessionModelCompat(findSessionDir(sessionId), model.alias, config);
     if (!compat.ok && !options["force-resume"]) {
@@ -1029,7 +1029,7 @@ function cmdShowSession(options, positionals) {
   const compat = targetAlias ? checkSessionModelCompat(sessionDir, findModel(config, targetAlias)?.alias || targetAlias, config) : null;
   const lines = [
     `## Kimi 历史会话：${session.title || sessionId}`,
-    `- 工作目录：${session.workDir || "未知"}`,
+    `- 工作目录：${session.workDir || session.projectWorkDir || "未知"}`,
     `- 上次模型：${sessionModelLabel(sessionModel)}${sessionModel.isLocal === null || sessionModel.isLocal === undefined ? "" : sessionModel.isLocal ? "（本地）" : "（云端）"}`,
     `- 更新时间：${session.updatedAt ? new Date(session.updatedAt).toLocaleString("zh-CN", { hour12: false }) : "未知"}`,
   ];

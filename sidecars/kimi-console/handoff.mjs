@@ -1,5 +1,9 @@
 import { findSessionDir, readWireTurns, resolveSessionModel, gitSnapshot, parseGitStatus } from '../../skills/kimi/scripts/kimi-lib.mjs';
 
+export function normalizeMessage(text) {
+  return String(text).replace(/\r\n?/g, '\n').replace(/\n(?:[\t ]*\n)+/g, '\n').trim();
+}
+
 export function summarizeSession(session, config) {
   if (!session?.id) return { turns: [], lastModel: null, text: '新开独立会话。' };
   const dir = session.sessionDir || findSessionDir(session.id);
@@ -15,6 +19,6 @@ export function buildHandoff(session, binding, workspace, config) {
   const git = gitSnapshot(workspace);
   const files = parseGitStatus(git.status).map((f) => `${f.code} ${f.path}`);
   const title = session?.title || binding?.sessionTitle || '新开独立会话';
-  const text = `仅用 Antigravity：请接手以下 Kimi 会话，后续不再调用 Kimi。\n\n[交接信息]\n会话：${title}\n工作目录：${workspace}\n上次模型：${summary.lastModel?.alias || summary.lastModel?.modelId || binding?.model || '未知'}\n\n[最近进展]\n${summary.text}\n\n[当前 Git 改动文件]\n${files.join('\n') || '无'}\n\n请根据以上上下文继续处理。`;
-  return { title, workspace, summary, files, git, text };
+  const text = `仅用 Antigravity：请接手以下 Kimi 会话，后续不再调用 Kimi。\n[交接信息]\n会话：${title}\n工作目录：${workspace}\n上次模型：${summary.lastModel?.alias || summary.lastModel?.modelId || binding?.model || '未知'}\n[最近进展]\n${summary.text}\n[当前 Git 改动文件]\n${files.join('\n') || '无'}\n请根据以上上下文继续处理。`;
+  return { title, workspace, summary, files, git, text: normalizeMessage(text) };
 }

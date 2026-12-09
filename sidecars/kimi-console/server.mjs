@@ -4,7 +4,7 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
-import { summarizeSession, buildHandoff } from './handoff.mjs';
+import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runner = path.resolve(here, '../../skills/kimi/scripts/run-kimi.mjs');
@@ -30,8 +30,21 @@ function runCommand(args) {
   const result = spawnSync(process.execPath, [runner, ...args], { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
   let data;
   try { data = JSON.parse(result.stdout); } catch { throw new Error(result.error?.message || result.stderr || '派活脚本未返回有效结果'); }
-  if (!data.ok) throw new Error(data.message || data.error || '操作失败');
+  if (!data.ok) {
+    const details = data.blocked || (typeof data.error === 'object' && data.error);
+    const message = [details?.message, details?.hint].filter((s) => typeof s === 'string' && s.trim()).join('；') || (typeof data.message === 'string' && data.message) || (typeof data.error === 'string' && data.error) || '操作失败';
+    const error = new Error(message);
+    error.data = data;
+    throw error;
+  }
   return data;
+}
+function directoryExists(dir) {
+  if (!dir || !String(dir).trim()) return false;
+  try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+}
+function validateSessionDirectory(session) {
+  if (session && !directoryExists(session.workDir || session.projectWorkDir)) throw new Error('所选会话的工作目录不存在或不是文件夹，请选择其他会话');
 }
 function currentSession(id) {
   if (!id) return null;
@@ -58,8 +71,8 @@ function sessions(p) {
   const items = result.sessions.filter((s) => {
     const w = s.workDir || s.projectWorkDir;
     if (w && /(?:^|[\\/])scratch\.tmp(?:[\\/]|$)/.test(w) && !fs.existsSync(w)) return false;
-    return (!query || [s.title, s.lastPrompt, s.id, w].some((x) => String(x || '').toLowerCase().includes(query))) && (yes(p.all) || lib.sameDir(w, dir));
-  }).map((s) => ({ ...s, isCurrentProject: lib.sameDir(s.workDir || s.projectWorkDir, dir), lastModel: lib.resolveSessionModel(s.sessionDir || lib.findSessionDir(s.id), c) }));
+    return (!query || [s.title, s.lastPrompt, s.id, w].some((x) => String(x || '').toLowerCase().includes(query))) && (yes(p.all) || (!!w && lib.sameDir(w, dir)));
+  }).map((s) => ({ ...s, isCurrentProject: !!(s.workDir || s.projectWorkDir) && lib.sameDir(s.workDir || s.projectWorkDir, dir), workDirExists: directoryExists(s.workDir || s.projectWorkDir), lastModel: lib.resolveSessionModel(s.sessionDir || lib.findSessionDir(s.id), c) }));
   items.sort((a, b) => Number(b.isCurrentProject) - Number(a.isCurrentProject) || (b.updatedAt || 0) - (a.updatedAt || 0));
   return { ok: true, sessions: items, source: result.source };
 }
@@ -85,18 +98,19 @@ async function health() {
 }
 function bind(p) {
   const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL), '--permission', String(p.permissionMode || p.permission || lib.DEFAULT_PERMISSION)];
-  if (p.sessionId) args.push('--session', String(p.sessionId));
+  if (p.sessionId) { validateSessionDirectory(currentSession(p.sessionId)); args.push('--session', String(p.sessionId)); }
   if (yes(p.forceResume)) args.push('--force-resume');
   const result = runCommand(args), session = currentSession(result.binding.sessionId), summary = summarizeSession(session, config());
   const b = result.binding;
-  const message = `/kimi [表单已选] [控制台已同步]\n项目：${b.projectName}\n路径：${b.workspace}\n模型：${b.model}（${result.model.kind}）\n权限：${b.permissionMode}\n会话ID：${b.sessionId || '新开独立会话'}\n模式：kimi\n${yes(p.forceResume) && b.sessionId ? '强制续聊：是\n' : ''}${result.notices.join('\n')}\n${result.warnings.join('\n')}\n[最近历史对话上下文]\n${summary.text}`;
+  const message = normalizeMessage(['/kimi [表单已选] [控制台已同步]', `项目：${b.projectName}`, `路径：${b.workspace}`, `模型：${b.model}（${result.model.kind}）`, `权限：${b.permissionMode}`, `会话ID：${b.sessionId || '新开独立会话'}`, '模式：kimi', yes(p.forceResume) && b.sessionId ? '强制续聊：是' : '', ...result.notices, ...result.warnings, '[最近历史对话上下文]', summary.text].filter(Boolean).join('\n'));
   return { ...result, summary, message };
 }
 function handoff(p) {
   const id = convId(p), state = lib.readStatus(), binding = lib.getConversation(state, id), dir = workspace({ workspace: p.workspace || binding?.workspace });
-  const session = currentSession(p.sessionId || binding?.sessionId);
+  const session = currentSession(Object.hasOwn(p, 'sessionId') ? p.sessionId : binding?.sessionId);
+  validateSessionDirectory(session);
   if (session && !lib.sameDir(session.workDir || session.projectWorkDir, dir)) throw new Error('会话与工作区不一致');
-  const packet = buildHandoff(session, binding, dir, config());
+  const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config());
   lib.updateStatus((s) => lib.clearConversation(s, id));
   return { ok: true, packet, message: packet.text };
 }
@@ -108,7 +122,7 @@ function stop(p) {
 }
 const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', (p) => ({ ok: true, ...lib.gitSnapshot(workspace(p)) })], '/api/health': ['GET', health], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/healthz': ['GET', () => ({ ok: true })] };
 const html = () => fs.readFileSync(path.join(here, 'index.html'), 'utf8');
-async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ok: false, error: e.message }; } }
+async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ...e.data, ok: false, error: e.message, ...(e.data ? { data: e.data } : {}) }; } }
 async function start() {
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp } = await import('sidecar_sdk');

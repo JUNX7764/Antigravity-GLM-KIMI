@@ -181,10 +181,10 @@ if command -v agy >/dev/null 2>&1; then
   PLUGINS_JSON="$(agy plugin list --json 2>/dev/null)"
   if [ -n "$PLUGINS_JSON" ]; then
     # 其他插件是否占用了 kimi 技能名或 kimi-telemetry 钩子名
-    OCCUPIED="$(printf '%s' "$PLUGINS_JSON" | json_pick 'value.filter((p) => p.name !== process.argv[1] && ((p.skills || []).includes("kimi") || (p.hooks || []).includes("kimi-telemetry"))).map((p) => p.name).join(", ")' "$PLUGIN_NAME")"
+    OCCUPIED="$(printf '%s' "$PLUGINS_JSON" | json_pick 'value.filter((p) => p.name !== process.argv[2] && ((p.skills || []).includes("kimi") || (p.hooks || []).includes("kimi-telemetry"))).map((p) => p.name).join(", ")' "$PLUGIN_NAME")"
     if [ -n "$OCCUPIED" ]; then fail "以下插件已占用 kimi 技能名或 kimi-telemetry 钩子名：${OCCUPIED}"; else ok "没有其他插件占用 kimi 技能名或 kimi-telemetry 钩子名"; fi
 
-    SELF_STATE="$(printf '%s' "$PLUGINS_JSON" | json_pick 'const p = value.find((item) => item.name === process.argv[1]); p ? (p.enabled ? "enabled" : "disabled") : "not-installed"' "$PLUGIN_NAME")"
+    SELF_STATE="$(printf '%s' "$PLUGINS_JSON" | json_pick '((p) => p ? (p.enabled ? "enabled" : "disabled") : "not-installed")(value.find((item) => item.name === process.argv[2]))' "$PLUGIN_NAME")"
     case "$SELF_STATE" in
       enabled) ok "${PLUGIN_NAME} 已安装并启用" ;;
       disabled) warn "${PLUGIN_NAME} 已安装但未启用（在 Antigravity 插件面板中启用）" ;;
