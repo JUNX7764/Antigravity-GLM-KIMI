@@ -1,0 +1,1034 @@
+(() => {
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const RICH_SELECT = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('appearance', 'base-select');
+const DOCTOR_COMMAND = 'bash /Users/Chester/.gemini/config/plugins/kimi-collaborator/scripts/doctor.sh';
+const MAIN_CLOUD_MODEL = 'kimi-code/k3.1-pro';
+const RUN_STATUS_TEXT = { done: '已完成', failed: '执行失败', stopped: '已停止', timeout: '已超时', starting: '启动中', running: '运行中', orphaned: '已结束（未监督）' };
+const TAB_ORDER = ['config', 'task', 'diff'];
+// 思考档位按钮的展示缩写：只改按钮文字，radio.value 始终保持原始档位值，
+// 所以提交给 /api/bind、config.toml 同步与草稿脏态判断都不受影响。
+const EFFORT_LABELS = { medium: 'med' };
+const TAB_IDS = { config: 'tab-config', task: 'tab-task', diff: 'tab-diff' };
+const PANEL_IDS = { config: 'panel-config', task: 'panel-task', diff: 'panel-diff' };
+
+const state = {
+  workspace: '',
+  convId: window.sidecar?.conversationId ? 'conv-' + window.sidecar.conversationId : (window.sidecar ? '' : 'conv-standalone-debug'),
+  models: [],
+  sessions: [],
+  knownSessions: new Map(),
+  selected: '',
+  rejected: '',
+  force: false,
+  initialized: false,
+  status: null,
+  polling: false,
+  modelScope: 'all',
+  logScope: 'all',
+  diff: null,
+  diffExpanded: false,
+  health: null,
+  conversationId: '',
+  conversationRequest: 0,
+  previewRequest: 0,
+};
+
+/* --------------------------------------------------------------- 小工具 */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function clear(node) {
+  node.replaceChildren();
+  return node;
+}
+
+function formatContext(size) {
+  const n = Number(size) || 0;
+  if (n <= 0) return '';
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(n % (1024 * 1024) ? 1 : 0)}M`;
+  if (n >= 1024) return `${Math.round(n / 1024)}K`;
+  return String(n);
+}
+
+function formatDuration(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${s % 60} 秒`;
+  return `${Math.floor(m / 60)} 时 ${m % 60} 分`;
+}
+
+const relativeFormat = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' });
+function relative(time) {
+  if (!time) return '时间未知';
+  const delta = time - Date.now();
+  const minutes = Math.round(delta / 60000);
+  if (Math.abs(minutes) < 60) return relativeFormat.format(minutes, 'minute');
+  const hours = Math.round(delta / 3600000);
+  if (Math.abs(hours) < 24) return relativeFormat.format(hours, 'hour');
+  return relativeFormat.format(Math.round(delta / 86400000), 'day');
+}
+
+/* ----------------------------------------------------------------- 反馈 */
+
+let noticeTimer = 0;
+function notice(text, tone = 'info') {
+  const box = $('notice');
+  clearTimeout(noticeTimer);
+  box.textContent = text || '';
+  box.dataset.tone = tone;
+  $('noticeClose').hidden = !(text && tone === 'error');
+  // 成功提示 3.5 秒后自动淡出清空；错误提示常驻，等用户手动关掉
+  if (text && tone === 'success') noticeTimer = setTimeout(() => notice(''), 3500);
+}
+
+async function copy(text, message) {
+  if (!text) { notice('没有可复制的内容', 'error'); return; }
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('当前环境不支持剪贴板');
+    await navigator.clipboard.writeText(text);
+    notice(message || '已复制', 'success');
+  } catch {
+    notice('复制失败，请手动选中文字复制', 'error');
+  }
+}
+
+/* ----------------------------------------------------------------- 请求 */
+
+async function api(route, options = {}) {
+  const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window);
+  const response = await fetcher(route, options);
+  const data = await response.json();
+  if (!response.ok || !data.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+
+function query(extra = {}) {
+  return new URLSearchParams({ workspace: state.workspace, convId: state.convId, ...extra }).toString();
+}
+
+async function post(route, data) {
+  return api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace: state.workspace, convId: state.convId, ...data }) });
+}
+
+/* ----------------------------------------------------------------- 标签页 */
+
+function selectTab(name, focus = false) {
+  // 键盘方向键按 state.tab 定位，必须和实际选中项保持一致
+  state.tab = name;
+  for (const key of TAB_ORDER) {
+    const tab = $(TAB_IDS[key]);
+    const panel = $(PANEL_IDS[key]);
+    const selected = key === name;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+    if (selected && focus) tab.focus();
+  }
+  if (name === 'diff' && !state.diff) loadDiff().catch((e) => notice(e.message, 'error'));
+}
+
+/* ------------------------------------------------------------------- 模型 */
+
+function currentModel() {
+  return state.models.find((m) => m.alias === $('model').value) || null;
+}
+
+function scopedModels() {
+  if (state.modelScope === 'local') return state.models.filter((m) => m.isLocal);
+  if (state.modelScope === 'cloud') return state.models.filter((m) => !m.isLocal);
+  return state.models;
+}
+
+function buildOption(model) {
+  const option = document.createElement('option');
+  option.value = model.alias;
+  const kind = model.isLocal ? '本地' : '云端';
+  const context = formatContext(model.maxContextSize) || '上下文未知';
+  if (RICH_SELECT) {
+    // 富排版有独立列放云端/本地标签，不需要方括号；纯文本兜底才靠方括号区分
+    option.append(el('span', 'opt-name', model.displayName || model.alias), el('span', 'opt-alias', model.alias), el('span', 'opt-tag', kind), el('span', 'opt-ctx', context));
+  } else {
+    option.textContent = `[${kind}] ${model.alias} · ${context}`;
+  }
+  return option;
+}
+
+function renderModels(preferred) {
+  const select = $('model');
+  const wanted = preferred !== undefined ? preferred : select.value;
+  let list = scopedModels();
+  // 当前已选模型永远留在列表里：筛掉它就把它补回最前面，避免选中项凭空消失
+  if (wanted && !list.some((m) => m.alias === wanted)) {
+    const pinned = state.models.find((m) => m.alias === wanted);
+    if (pinned) list = [pinned, ...list];
+  }
+  const groups = new Map();
+  for (const model of list) {
+    if (!groups.has(model.provider)) groups.set(model.provider, []);
+    groups.get(model.provider).push(model);
+  }
+  const children = [];
+  if (RICH_SELECT) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.append(document.createElement('selectedcontent'));
+    children.push(button);
+  }
+  for (const [provider, models] of groups) {
+    const group = document.createElement('optgroup');
+    group.label = provider;
+    for (const model of models) group.append(buildOption(model));
+    children.push(group);
+  }
+  select.replaceChildren(...children);
+  if (wanted && list.some((m) => m.alias === wanted)) select.value = wanted;
+}
+
+function quickCandidates() {
+  const picks = [];
+  const add = (alias) => { if (alias && !picks.includes(alias) && state.models.some((m) => m.alias === alias)) picks.push(alias); };
+  const data = state.status;
+  if (data?.defaults?.remembered) add(data.defaults.model);
+  else add(data?.binding?.model);
+  add(MAIN_CLOUD_MODEL);
+  add(state.models.find((m) => m.isLocal)?.alias);
+  return picks.slice(0, 3);
+}
+
+function renderQuickPicks() {
+  const box = $('quickPicks');
+  const picks = quickCandidates();
+  const current = $('model').value;
+  box.replaceChildren(...picks.map((alias) => {
+    const model = state.models.find((m) => m.alias === alias);
+    const button = el('button', 'quick-pick', model?.displayName || alias);
+    button.type = 'button';
+    button.title = alias;
+    button.setAttribute('aria-pressed', String(alias === current));
+    button.addEventListener('click', () => {
+      if ($('model').value === alias) return;
+      // 先重建选项：当前筛选范围里没有这个模型时，直接赋值会静默失败
+      renderModels(alias);
+      modelChanged();
+    });
+    return button;
+  }));
+  box.hidden = picks.length === 0;
+}
+
+function renderLocalNote() {
+  const model = currentModel();
+  $('localModelWarning').hidden = !(model?.isLocal === true && state.health?.local === false);
+}
+
+/* --------------------------------------------------------------- 思考档位 */
+
+function effortOptions() {
+  const model = currentModel();
+  return (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
+}
+
+function effort() {
+  return effortOptions().length ? (document.querySelector('input[name="effort"]:checked')?.value || '') : '';
+}
+
+function permission() {
+  return state.status?.cliCapabilities?.promptAcceptsPermissionFlags === true ? (document.querySelector('input[name="permission"]:checked')?.value || 'auto') : 'auto';
+}
+
+// 优先回填当前绑定或项目记忆的档位，其次是该模型的默认档位，最后退到第一个可用档位
+function preferredEffort(options) {
+  const candidates = [state.status?.binding?.effort, state.status?.defaults?.effort, currentModel()?.defaultEffort];
+  return candidates.map((v) => String(v || '').trim()).find((v) => options.includes(v)) || options[0] || '';
+}
+
+function renderEfforts() {
+  const box = $('effort');
+  const options = effortOptions();
+  box.replaceChildren();
+  if (!options.length) {
+    const label = document.createElement('label');
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'effort';
+    radio.disabled = true;
+    radio.checked = true;
+    label.append(radio, document.createTextNode('不支持'));
+    box.append(label);
+    box.dataset.disabled = 'true';
+    box.setAttribute('aria-disabled', 'true');
+    $('effortHint').textContent = '当前模型不支持切换思考档位';
+    return;
+  }
+  box.dataset.disabled = 'false';
+  box.removeAttribute('aria-disabled');
+  const selected = preferredEffort(options);
+  for (const value of options) {
+    const label = document.createElement('label');
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'effort';
+    radio.value = value;
+    radio.checked = value === selected;
+    const shown = EFFORT_LABELS[value] || value;
+    if (shown !== value) label.title = value;
+    label.append(radio, document.createTextNode(shown));
+    box.append(label);
+  }
+  const fallback = currentModel()?.defaultEffort;
+  $('effortHint').textContent = fallback && options.includes(fallback) ? `默认档位：${fallback}` : '';
+}
+
+/* ----------------------------------------------------------------- 会话 */
+
+function sessionTitleOf(session) {
+  return session.title || session.lastPrompt || session.id;
+}
+
+function newSessionRow() {
+  const row = el('div', 'session');
+  row.dataset.sessionId = '';
+  const main = el('label', 'session-main');
+  const radio = document.createElement('input');
+  radio.type = 'radio';
+  radio.name = 'session';
+  radio.checked = state.selected === '';
+  radio.addEventListener('change', () => { state.selected = ''; state.rejected = ''; checkMismatch(); });
+  const body = el('span', 'session-body');
+  const line1 = el('span', 'session-line1');
+  line1.append(el('span', 'session-title', '新开独立会话'));
+  const line2 = el('span', 'session-line2');
+  line2.append(el('span', 'session-meta', '不带历史记忆，从零开始'));
+  body.append(line1, line2);
+  main.append(radio, body);
+  row.append(main);
+  return row;
+}
+
+function sessionRow(session) {
+  const row = el('div', 'session');
+  row.dataset.sessionId = session.id;
+  const main = el('label', 'session-main');
+  const radio = document.createElement('input');
+  radio.type = 'radio';
+  radio.name = 'session';
+  radio.checked = state.selected === session.id;
+  radio.addEventListener('change', () => { state.selected = session.id; state.rejected = ''; checkMismatch(); });
+  const body = el('span', 'session-body');
+  const title = sessionTitleOf(session);
+  const line1 = el('span', 'session-line1');
+  const titleNode = el('span', 'session-title', title);
+  titleNode.title = title;
+  line1.append(titleNode);
+  if (session.updatedAt) {
+    const time = el('time', 'session-time', relative(session.updatedAt));
+    time.dateTime = new Date(session.updatedAt).toISOString();
+    line1.append(time);
+  } else {
+    line1.append(el('span', 'session-time', '时间未知'));
+  }
+  const project = (session.workDir || session.projectWorkDir || '').split('/').filter(Boolean).pop() || '未知项目';
+  const modelName = session.lastModel?.alias || session.lastModel?.modelId || '模型未知';
+  const line2 = el('span', 'session-line2');
+  line2.append(el('span', 'session-meta', `${project} · ${modelName}`));
+  const model = currentModel();
+  const last = session.lastModel;
+  const differs = !!last?.known && (last.alias ? last.alias !== model?.alias : !!last.modelId && last.modelId !== model?.model);
+  if (differs) line2.append(el('span', 'tag tag-warn', '模型不同'));
+  if (session.workDirExists === false) {
+    row.dataset.invalid = 'true';
+    line2.append(el('span', 'tag', '目录不存在'));
+  }
+  body.append(line1, line2);
+  main.append(radio, body);
+  const preview = el('button', 'btn btn-quiet session-preview', '预览');
+  preview.type = 'button';
+  preview.setAttribute('aria-label', `预览会话：${title}`);
+  preview.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openPreview(session.id, title);
+  });
+  row.append(main, preview);
+  return row;
+}
+
+function renderSessions() {
+  const box = $('sessions');
+  const rows = [newSessionRow()];
+  if ($('showAll').checked) {
+    const current = state.sessions.filter((s) => s.isCurrentProject);
+    const others = state.sessions.filter((s) => !s.isCurrentProject);
+    if (current.length) rows.push(el('div', 'session-group', '当前项目'), ...current.map(sessionRow));
+    if (others.length) rows.push(el('div', 'session-group', '其他目录'), ...others.map(sessionRow));
+  } else {
+    rows.push(...state.sessions.map(sessionRow));
+  }
+  box.replaceChildren(...rows);
+}
+
+function checkMismatch() {
+  const session = state.knownSessions.get(state.selected || state.rejected);
+  const last = session?.lastModel;
+  const model = currentModel();
+  const different = last?.known && (last.alias ? last.alias !== model?.alias : last.modelId && last.modelId !== model?.model);
+  $('mismatch').hidden = !different;
+  $('mismatchBox').hidden = !different;
+  // 「强制续聊」平时隐藏：只有所选会话与当前模型不一致（跨模型提示出现）或已经勾选时才露出来
+  $('forceRow').hidden = !(different || state.force);
+  if (different) {
+    $('mismatch').textContent = `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
+    if (!state.force && state.selected) { state.rejected = state.selected; state.selected = ''; }
+    if (state.force && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+  } else if (state.rejected) {
+    state.selected = state.rejected;
+    state.rejected = '';
+  }
+  $('useSessionModel').hidden = !(different && last?.alias && state.models.some((m) => m.alias === last.alias));
+  const selectedSession = state.knownSessions.get(state.selected);
+  const dir = selectedSession?.workDir || selectedSession?.projectWorkDir || '';
+  const invalid = !!selectedSession && !selectedSession.workDirExists;
+  $('sessionDirHint').hidden = !invalid && (!selectedSession || selectedSession.isCurrentProject);
+  $('sessionDirHint').textContent = invalid ? `所选会话的工作目录无效或不存在：${dir || '未知目录'}，无法绑定或交接。` : `将绑定或交接至该会话目录：${dir}`;
+  $('apply').disabled = invalid;
+  $('handoff').disabled = invalid;
+  renderSessions();
+  renderContext();
+}
+
+let sessionRequest = 0;
+async function loadSessions(clearMissing = false) {
+  const request = ++sessionRequest;
+  const data = await api('/api/sessions?' + query({ all: $('showAll').checked ? '1' : '0', q: $('search').value }));
+  if (request !== sessionRequest) return;
+  state.sessions = data.sessions;
+  for (const session of data.sessions) state.knownSessions.set(session.id, session);
+  if (clearMissing || !$('showAll').checked) {
+    if (state.selected && !state.sessions.some((s) => s.id === state.selected)) state.selected = '';
+    if (state.rejected && !state.sessions.some((s) => s.id === state.rejected)) state.rejected = '';
+  }
+  $('searchCount').textContent = `${data.sessions.length} 条`;
+  checkMismatch();
+}
+
+function targetWorkspace() {
+  const s = state.knownSessions.get(state.selected);
+  return s ? (s.workDir || s.projectWorkDir) : state.workspace;
+}
+
+/* --------------------------------------------------------------- 绑定摘要 */
+
+function effectiveConfig() {
+  const data = state.status;
+  const binding = data?.binding;
+  const defaults = data?.defaults;
+  return {
+    model: binding?.model || defaults?.model || '',
+    effort: binding ? (binding.effort || '') : (defaults?.effort || ''),
+    permission: binding?.permissionMode || defaults?.permissionMode || 'auto',
+    sessionId: binding ? (binding.sessionId || '') : '',
+  };
+}
+
+function draftDirty() {
+  const base = effectiveConfig();
+  const selectorShown = !$('permissionSelector').hidden;
+  // 基线档位取 preferredEffort 的落点：renderEfforts 初始选中的就是它，
+  // 拿它比才不会在「绑定没存档位、模型自带默认档位」时一打开就误报有未应用更改
+  return $('model').value !== base.model
+    || effort() !== preferredEffort(effortOptions())
+    || (selectorShown ? permission() : 'auto') !== (selectorShown ? base.permission : 'auto')
+    || state.selected !== base.sessionId;
+}
+
+function renderContext() {
+  const data = state.status;
+  const session = state.knownSessions.get(state.selected);
+  const dir = session ? (session.workDir || session.projectWorkDir) : state.workspace;
+  const name = (dir || '').split('/').filter(Boolean).pop();
+  $('contextDir').textContent = name || '未获取工作区';
+  $('contextDir').title = dir || '';
+  $('contextCross').hidden = !(session && !session.isCurrentProject);
+  const branch = state.diff?.isRepo ? state.diff.branch : '';
+  $('contextBranch').hidden = !branch;
+  $('contextBranch').textContent = branch || '';
+
+  const base = effectiveConfig();
+  const model = state.models.find((m) => m.alias === base.model);
+  const parts = [model ? (model.displayName || model.alias) : (base.model || '未选择模型')];
+  if (model) parts.push(model.isLocal ? '本地' : '云端');
+  // 生效档位同样按「存档值 → 模型默认档位 → 第一个可用档位」落点，和表单初始选中保持一致
+  const baseOptions = (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
+  const landed = [base.effort, model?.defaultEffort].map((v) => String(v || '').trim()).find((v) => baseOptions.includes(v)) || baseOptions[0] || '';
+  if (landed) parts.push(`思考 ${landed}`);
+  parts.push(`权限 ${base.permission}`);
+  const boundSession = state.knownSessions.get(base.sessionId);
+  parts.push(boundSession ? sessionTitleOf(boundSession) : (base.sessionId ? '已绑定历史会话' : '新开独立会话'));
+  $('contextConfig').textContent = parts.join(' · ');
+
+  const dirty = draftDirty();
+  $('contextDraft').hidden = !dirty;
+  $('apply').textContent = !data?.binding ? '应用配置并同步' : dirty ? '应用新配置' : state.selected ? '原位续聊并同步' : '重新同步到对话';
+}
+
+/* ------------------------------------------------------------------ 环境 */
+
+function paintHealth(h) {
+  state.health = h;
+  const cliOk = !!(h.cli && h.config);
+  $('cliDot').dataset.tone = cliOk ? 'ok' : 'bad';
+  $('localDot').dataset.tone = h.local ? 'ok' : 'bad';
+  $('healthDot').dataset.tone = cliOk ? (h.local ? 'ok' : 'warn') : 'bad';
+  $('cliNote').textContent = [cliOk ? '配置与 CLI 可用' : (h.configError || '配置或 CLI 不可用'), h.loginNote].filter(Boolean).join('；');
+  $('localHealthNote').textContent = h.local ? '本地服务已响应' : '本地 8001 未响应';
+  renderLocalNote();
+}
+
+async function recheckHealth() {
+  notice('正在检测环境…');
+  try {
+    paintHealth(await api('/api/health'));
+    notice('环境检测完成', 'success');
+  } catch (e) {
+    notice(e.message, 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ 任务 */
+
+let runTicker = 0;
+function stopRunTicker() {
+  clearInterval(runTicker);
+  runTicker = 0;
+}
+
+function startRunTicker(startedAt) {
+  stopRunTicker();
+  const base = startedAt || Date.now();
+  const tick = () => {
+    const node = $('statElapsed');
+    if (node) node.textContent = formatDuration((Date.now() - base) / 1000);
+  };
+  tick();
+  runTicker = setInterval(tick, 1000);
+}
+
+function logEntry(entry) {
+  if (typeof entry === 'string') return { kind: 'info', text: entry };
+  return { kind: entry?.kind || 'info', text: entry?.text || '' };
+}
+
+function inLogScope(kind, scope) {
+  if (scope === 'all') return true;
+  // 「仅报错」要把 CLI 的 stderr 也算进来：它和 error 事件一样是失败信号
+  if (scope === 'error') return kind === 'error' || kind === 'stderr';
+  return kind === scope;
+}
+
+function renderLogs(run) {
+  const logs = (Array.isArray(run?.logs) ? run.logs : []).map(logEntry);
+  $('logs').textContent = logs.map((l) => l.text).join('\n') || '暂无日志';
+  const scope = state.logScope;
+  const rows = logs.filter((l) => inLogScope(l.kind, scope)).map((l) => {
+    const row = el('span', 'log-line', l.text);
+    row.dataset.kind = l.kind;
+    return row;
+  });
+  const box = clear($('logList'));
+  if (!rows.length) box.append(el('p', 'hint', logs.length ? '这个范围内没有日志。' : '暂无日志'));
+  else box.append(...rows);
+}
+
+function paintRun(data) {
+  const run = data.activeRun || data.lastRun;
+  const active = !!data.activeRun;
+  $('stop').hidden = !active;
+  $('runProgress').hidden = !active;
+  $('taskDot').hidden = !active;
+  $('runEmpty').hidden = !!run;
+  $('goConfig').hidden = !!data.binding;
+  const statusText = active ? '运行中' : (RUN_STATUS_TEXT[run?.status] || run?.status || '');
+  // 步骤和状态常常是同一句话（比如都是「已完成」），相同时只显示一次
+  const step = run?.step && run.step !== statusText ? run.step : '';
+  $('run').textContent = run ? ([statusText, step].filter(Boolean).join(' · ') || '暂无任务') : '暂无任务';
+
+  const stats = clear($('runStats'));
+  if (run) {
+    const add = (label, value) => {
+      const item = el('span', 'stat');
+      const valueNode = el('b', '', value);
+      item.append(document.createTextNode(`${label} `), valueNode);
+      stats.append(item);
+      return valueNode;
+    };
+    // 计时器只改写数值节点，标签「耗时」不会被冲掉
+    add('耗时', formatDuration(data.elapsedSeconds)).id = 'statElapsed';
+    add('工具调用', String(run.toolCalls ?? 0));
+    const changed = run.git?.changedFiles?.length;
+    if (Number.isFinite(changed)) add('改动', `${changed} 个文件`);
+    if (run.exitCode !== null && run.exitCode !== undefined) add('退出码', String(run.exitCode));
+    if (active) startRunTicker(data.activeRun.startedAt || (Date.now() - (data.elapsedSeconds || 0) * 1000));
+    else stopRunTicker();
+  } else {
+    stopRunTicker();
+  }
+
+  const diagnostics = [run?.apiError?.message, run?.cliErrorLine, run?.intercepted ? '有高危动作被权限档位拦截。' : ''].filter(Boolean);
+  $('runDiagnostics').hidden = diagnostics.length === 0;
+  $('runDiagnosticsText').textContent = diagnostics.join('\n');
+  $('runDiagnosticsText').style.whiteSpace = 'pre-wrap';
+  renderLogs(run);
+}
+
+/* ------------------------------------------------------------------ 对话 */
+
+function turnBlock(role, text, copyable) {
+  const wrap = el('div', 'stack');
+  const head = el('div', 'turn-role');
+  head.append(el('span', '', role));
+  if (copyable && text) {
+    const button = el('button', 'btn btn-quiet', '复制');
+    button.type = 'button';
+    button.addEventListener('click', () => copy(text, '已复制这条回复'));
+    head.append(button);
+  }
+  wrap.append(head, el('p', 'turn-text', text || '（无文本）'));
+  return wrap;
+}
+
+function renderTurns(box, data) {
+  const nodes = [];
+  const turns = Array.isArray(data?.turns) ? data.turns : [];
+  if (!turns.length) nodes.push(el('p', 'hint', '这个会话还没有可展示的问答记录。'));
+  for (const turn of turns) {
+    const wrap = el('div', 'turn');
+    wrap.append(turnBlock('用户', turn.user, false));
+    if (Array.isArray(turn.tools) && turn.tools.length) {
+      const tools = el('div', 'turn-tools');
+      for (const tool of turn.tools) tools.append(el('span', 'tag', tool?.detail ? `${tool.name} ${tool.detail}` : (tool?.name || '工具')));
+      wrap.append(tools);
+    }
+    if (turn.assistant) wrap.append(turnBlock('Kimi', turn.assistant, true));
+    nodes.push(wrap);
+  }
+  clear(box).append(...nodes);
+}
+
+async function loadConversation(sessionId) {
+  const box = $('conversation');
+  if (!sessionId) {
+    clear(box).append(el('p', 'hint', '绑定或运行到 Kimi 会话后，这里会显示最近几轮问答。'));
+    return;
+  }
+  const request = ++state.conversationRequest;
+  try {
+    const data = await api('/api/session-preview?' + new URLSearchParams({ id: sessionId, turns: '8' }));
+    if (request !== state.conversationRequest) return;
+    renderTurns(box, data);
+  } catch (e) {
+    if (request !== state.conversationRequest) return;
+    clear(box).append(el('p', 'hint hint-warning', `读取对话记录失败：${e.message}`));
+  }
+}
+
+/* ------------------------------------------------------------------ 预览 */
+
+function openDialog(dialog) {
+  if (typeof dialog.showModal === 'function') dialog.showModal();
+  else dialog.setAttribute('open', '');
+}
+
+function bindDialogDismiss(dialog) {
+  // closedby="any" 由浏览器处理；老浏览器用指针事件补一个点击外部关闭
+  if ('closedBy' in dialog) return;
+  let armed = false;
+  dialog.addEventListener('pointerdown', (event) => { armed = event.target === dialog; });
+  dialog.addEventListener('pointerup', (event) => {
+    if (armed && event.target === dialog) dialog.close('');
+    armed = false;
+  });
+}
+
+async function openPreview(id, title) {
+  const dialog = $('previewDialog');
+  const body = $('previewBody');
+  $('previewTitle').textContent = title || '会话预览';
+  clear(body).append(el('p', 'hint', '正在加载…'));
+  openDialog(dialog);
+  const request = ++state.previewRequest;
+  try {
+    const data = await api('/api/session-preview?' + new URLSearchParams({ id, turns: '6' }));
+    if (request !== state.previewRequest) return;
+    renderTurns(body, data);
+  } catch (e) {
+    if (request !== state.previewRequest) return;
+    clear(body).append(el('p', 'hint hint-warning', e.message));
+  }
+}
+
+/* ------------------------------------------------------------------- Diff */
+
+const DIFF_STATUS_HINT = { M: '已修改', A: '新增', D: '已删除', R: '已重命名', '?': '未跟踪' };
+
+function renderPatch(file) {
+  const code = el('pre', 'diff-code');
+  code.setAttribute('role', 'region');
+  code.tabIndex = 0;
+  code.setAttribute('aria-label', `${file.path} 的改动内容`);
+  if (file.binary) { code.textContent = '二进制文件，不展示内容。'; return code; }
+  if (!file.patch) { code.textContent = '没有可展示的补丁内容。'; return code; }
+  for (const line of String(file.patch).split('\n')) {
+    const row = el('span', 'diff-line', line || ' ');
+    row.dataset.type = line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('@@') ? 'hunk' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : 'ctx';
+    code.append(row);
+  }
+  return code;
+}
+
+function diffFileRow(file) {
+  const details = el('details', 'diff-file');
+  details.open = state.diffExpanded;
+  const summary = document.createElement('summary');
+  const status = el('span', 'diff-status', file.status || '?');
+  status.dataset.status = file.status || '?';
+  status.title = DIFF_STATUS_HINT[file.status] || '';
+  const pathBox = el('span', 'diff-path');
+  pathBox.title = file.path;
+  const cut = file.path.lastIndexOf('/') + 1;
+  pathBox.append(el('span', 'diff-dir', file.path.slice(0, cut)), el('span', 'diff-name', file.path.slice(cut)));
+  const nums = el('span', 'diff-nums');
+  nums.append(el('span', 'diff-count', `+${file.added || 0}`), el('span', 'diff-count diff-count-del', `-${file.deleted || 0}`));
+  const copyPath = el('button', 'btn btn-quiet', '复制路径');
+  copyPath.type = 'button';
+  copyPath.addEventListener('click', (event) => {
+    // 复制路径不能顺带把文件折叠面板展开或收起
+    event.preventDefault();
+    event.stopPropagation();
+    copy(file.path, '已复制文件路径');
+  });
+  summary.append(status, pathBox, nums, copyPath);
+  details.append(summary, renderPatch(file));
+  return details;
+}
+
+function renderDiff() {
+  const data = state.diff;
+  const files = Array.isArray(data?.files) ? data.files : [];
+  const summary = data?.summary || { files: 0, added: 0, deleted: 0 };
+  $('diffBranch').hidden = !data?.branch;
+  $('diffBranch').textContent = data?.branch || '';
+  const count = $('diffCount');
+  count.hidden = !(data?.isRepo && files.length);
+  count.textContent = String(files.length);
+  $('diffSummary').textContent = !data ? '暂无改动'
+    : !data.isRepo ? '当前目录不是 Git 仓库'
+      : `${files.length} 个文件 · +${summary.added} −${summary.deleted}${data.truncated ? ' · 补丁过大已截断' : ''}`;
+  const box = clear($('diffFiles'));
+  if (files.length) box.append(...files.map(diffFileRow));
+  $('diff').hidden = files.length > 0;
+  $('diff').textContent = data ? (data.diffStat || data.status || '暂无改动') : '暂无改动';
+  $('diffToggleAll').disabled = files.length === 0;
+  $('diffToggleAll').textContent = state.diffExpanded ? '全部折叠' : '全部展开';
+  $('diffToggleAll').setAttribute('aria-expanded', String(state.diffExpanded));
+  renderContext();
+}
+
+async function loadDiff() {
+  state.diff = await api('/api/diff?' + query());
+  renderDiff();
+}
+
+/* ------------------------------------------------------------------ 状态 */
+
+function paintStatus(data) {
+  state.status = data;
+  $('workspace').textContent = '当前工作目录：' + data.workspace;
+  $('lock').textContent = data.activeRun ? '运行中' : data.binding ? '已锁定' : '未锁定';
+  $('lock').dataset.tone = data.activeRun ? 'running' : data.binding ? 'locked' : 'idle';
+  if (!state.initialized && state.models.length) {
+    renderModels(data.binding?.model || data.defaults.model);
+    const radio = document.querySelector(`input[name="permission"][value="${data.binding?.permissionMode || data.defaults.permissionMode}"]`);
+    if (radio) radio.checked = true;
+    state.selected = data.binding?.sessionId || '';
+    state.initialized = true;
+    modelChanged();
+  }
+  $('permissionSelector').hidden = data.cliCapabilities?.promptAcceptsPermissionFlags !== true;
+  paintRun(data);
+  if (data.health) paintHealth(data.health);
+  const sessionId = data.binding?.sessionId || data.activeRun?.sessionId || data.lastRun?.sessionId || '';
+  if (sessionId !== state.conversationId) {
+    state.conversationId = sessionId;
+    loadConversation(sessionId);
+  }
+  renderContext();
+}
+
+async function poll() {
+  if (document.hidden || state.polling) return;
+  state.polling = true;
+  try {
+    const data = await api('/api/status?' + query());
+    const hadStatus = !!state.status;
+    const wasRunning = !!state.status?.activeRun;
+    paintStatus(data);
+    if (wasRunning && !data.activeRun) await loadDiff();
+    // 轮询第一次发现「空闲 → 运行中」时自动切到任务页
+    if (hadStatus && !wasRunning && data.activeRun) selectTab('task');
+  } catch (e) {
+    notice(e.message, 'error');
+  } finally {
+    state.polling = false;
+    schedulePoll(state.status?.activeRun ? 1000 : 5000);
+  }
+}
+
+async function refresh() {
+  try {
+    paintHealth(await api('/api/health'));
+    await poll();
+    await Promise.all([loadSessions(), loadDiff()]);
+  } catch (e) {
+    notice(e.message, 'error');
+  }
+}
+
+async function loadOptions() {
+  const data = await api('/api/options');
+  state.models = data.models;
+  const local = data.models.filter((m) => m.isLocal).length;
+  $('modelStats').textContent = `云端 ${data.models.length - local} 个 · 本地 ${local} 个`;
+  renderModels(data.defaultModel);
+  modelChanged();
+}
+
+async function deliver(message) {
+  if (window.sidecar?.agent?.sendMessage && state.convId) {
+    await window.sidecar.agent.sendMessage(message);
+    notice('已发送到当前对话', 'success');
+    return;
+  }
+  if (window.sidecar) throw new Error('无法获取当前对话，请在 Antigravity 对话中打开控制台');
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(message);
+    notice('独立调试：消息已复制到剪贴板', 'success');
+  } else {
+    notice('无法访问剪贴板，请手动复制下方消息', 'error');
+    $('logs').textContent = message;
+    $('logs').closest('details').open = true;
+  }
+}
+
+async function action(button, task) {
+  button.disabled = true;
+  notice('处理中…');
+  try {
+    await task();
+  } catch (e) {
+    notice(e.message, 'error');
+  } finally {
+    button.disabled = false;
+    checkMismatch();
+  }
+}
+
+function modelChanged() {
+  renderEfforts();
+  renderQuickPicks();
+  renderLocalNote();
+  checkMismatch();
+}
+
+function setWorkspace(uris) {
+  const uri = Array.isArray(uris) ? uris[0] : '';
+  try {
+    state.workspace = uri?.startsWith('file:') ? decodeURIComponent(new URL(uri).pathname) : (uri || '');
+  } catch {
+    state.workspace = '';
+  }
+  state.initialized = false;
+  state.selected = '';
+  state.rejected = '';
+  state.status = null;
+  state.diff = null;
+  state.conversationId = '';
+  state.knownSessions.clear();
+  refresh();
+}
+
+/* ------------------------------------------------------------------ 事件 */
+
+function bindEvents() {
+  for (const key of TAB_ORDER) $(TAB_IDS[key]).addEventListener('click', () => selectTab(key));
+  document.querySelector('.tablist').addEventListener('keydown', (event) => {
+    const index = TAB_ORDER.indexOf(state.tab);
+    let next = -1;
+    if (event.key === 'ArrowRight') next = (index + 1) % TAB_ORDER.length;
+    else if (event.key === 'ArrowLeft') next = (index - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = TAB_ORDER.length - 1;
+    else return;
+    event.preventDefault();
+    selectTab(TAB_ORDER[next], true);
+  });
+
+  $('model').addEventListener('change', modelChanged);
+  // 思考档位不在 modelChanged 里重绘，但它会改变草稿脏态，必须自己刷新摘要条
+  $('effort').addEventListener('change', renderContext);
+  for (const input of document.querySelectorAll('input[name="modelScope"]')) {
+    input.addEventListener('change', () => {
+      state.modelScope = input.value;
+      renderModels();
+      renderQuickPicks();
+    });
+  }
+  for (const input of document.querySelectorAll('input[name="permission"]')) input.addEventListener('change', renderContext);
+  for (const input of document.querySelectorAll('input[name="logScope"]')) {
+    input.addEventListener('change', () => {
+      state.logScope = input.value;
+      renderLogs(state.status?.activeRun || state.status?.lastRun || null);
+    });
+  }
+  $('force').addEventListener('change', () => { state.force = $('force').checked; checkMismatch(); });
+
+  $('useSessionModel').addEventListener('click', () => {
+    const wanted = state.rejected || state.selected;
+    const alias = state.knownSessions.get(wanted)?.lastModel?.alias;
+    if (!alias) return;
+    renderModels(alias);
+    state.selected = wanted;
+    state.rejected = '';
+    modelChanged();
+    notice(`已切回 ${alias}，并恢复选中该会话`, 'success');
+  });
+
+  $('revertDraft').addEventListener('click', () => {
+    const base = effectiveConfig();
+    if (base.model) renderModels(base.model);
+    const radio = document.querySelector(`input[name="permission"][value="${base.permission}"]`);
+    if (radio) radio.checked = true;
+    state.selected = base.sessionId;
+    state.rejected = '';
+    state.force = false;
+    $('force').checked = false;
+    modelChanged();
+    notice('已还原到当前生效配置', 'success');
+  });
+
+  let searchTimer;
+  $('search').addEventListener('input', () => {
+    $('searchClear').hidden = !$('search').value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadSessions().catch((e) => notice(e.message, 'error')), 180);
+  });
+  $('searchClear').addEventListener('click', () => {
+    $('search').value = '';
+    $('searchClear').hidden = true;
+    $('search').focus();
+    loadSessions().catch((e) => notice(e.message, 'error'));
+  });
+
+  $('showAll').addEventListener('change', () => {
+    if (!$('showAll').checked) {
+      for (const key of ['selected', 'rejected']) if (state[key] && !state.knownSessions.get(state[key])?.isCurrentProject) state[key] = '';
+      state.sessions = state.sessions.filter((session) => session.isCurrentProject);
+      checkMismatch();
+    }
+    loadSessions(!$('showAll').checked).catch((e) => notice(e.message, 'error'));
+  });
+
+  $('refresh').addEventListener('click', refresh);
+  $('healthRecheck').addEventListener('click', recheckHealth);
+  $('localRecheck').addEventListener('click', recheckHealth);
+  $('copyDoctor').addEventListener('click', () => copy(DOCTOR_COMMAND, '已复制体检命令'));
+  $('noticeClose').addEventListener('click', () => notice(''));
+  $('workspace').addEventListener('click', () => copy(state.status?.workspace || state.workspace, '已复制工作目录路径'));
+  $('goConfig').addEventListener('click', () => selectTab('config'));
+  $('reloadConversation').addEventListener('click', () => loadConversation(state.conversationId));
+  $('copyLogs').addEventListener('click', () => copy($('logs').textContent, '已复制日志'));
+  $('copyError').addEventListener('click', () => copy($('runDiagnosticsText').textContent, '已复制报错'));
+  $('diffRefresh').addEventListener('click', () => loadDiff().catch((e) => notice(e.message, 'error')));
+  $('diffToggleAll').addEventListener('click', () => {
+    state.diffExpanded = !state.diffExpanded;
+    for (const details of $('diffFiles').querySelectorAll('details')) details.open = state.diffExpanded;
+    $('diffToggleAll').textContent = state.diffExpanded ? '全部折叠' : '全部展开';
+    $('diffToggleAll').setAttribute('aria-expanded', String(state.diffExpanded));
+  });
+
+  $('apply').addEventListener('click', () => action($('apply'), async () => {
+    if (!state.convId) throw new Error('无法获取当前对话 ID');
+    if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目');
+    const result = await post('/api/bind', { workspace: targetWorkspace(), model: $('model').value, permissionMode: permission(), effort: effort(), sessionId: state.selected, forceResume: state.force });
+    await deliver(result.message);
+    await poll();
+  }));
+
+  $('handoff').addEventListener('click', () => action($('handoff'), async () => {
+    if (!state.convId) throw new Error('无法获取当前对话 ID');
+    if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目');
+    const result = await post('/api/handoff', { workspace: targetWorkspace(), sessionId: state.selected });
+    await deliver(result.message);
+    await poll();
+  }));
+
+  $('stop').addEventListener('click', () => {
+    const dialog = $('stopConfirmDialog');
+    dialog.returnValue = '';
+    openDialog(dialog);
+  });
+  $('stopConfirmDialog').addEventListener('close', () => {
+    if ($('stopConfirmDialog').returnValue !== 'stop') return;
+    action($('stop'), async () => {
+      const result = await post('/api/stop', { runId: state.status?.activeRun?.runId });
+      notice(result.message, 'success');
+      await poll();
+    });
+  });
+
+  bindDialogDismiss($('previewDialog'));
+  bindDialogDismiss($('stopConfirmDialog'));
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(pollTimer);
+    else schedulePoll(0);
+  });
+}
+
+/* ------------------------------------------------------------------ 启动 */
+
+let pollTimer;
+function schedulePoll(delay) {
+  clearTimeout(pollTimer);
+  if (!document.hidden) pollTimer = setTimeout(poll, delay);
+}
+
+state.tab = 'config';
+bindEvents();
+selectTab('config');
+(async () => {
+  try {
+    await loadOptions();
+    if (window.sidecar?.getWorkspaceUris) {
+      try {
+        setWorkspace(await window.sidecar.getWorkspaceUris());
+      } catch {
+        setWorkspace([]);
+      }
+    } else {
+      setWorkspace([]);
+    }
+    if (window.sidecar?.onWorkspaceChange) window.sidecar.onWorkspaceChange(setWorkspace);
+    schedulePoll(0);
+  } catch (e) {
+    notice(e.message, 'error');
+  }
+})();
+})();

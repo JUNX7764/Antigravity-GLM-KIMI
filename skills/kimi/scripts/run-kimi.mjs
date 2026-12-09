@@ -3,12 +3,12 @@
  * kimi-collaborator 统一派活脚本（纯 Node 内置模块，零 npm 依赖）。
  *
  *   node run-kimi.mjs run <workspace> --model <alias> (--prompt <text> | --prompt-file <path>)
- *                        [--permission yolo|auto] [--allow-auto] [--session <id>] [--force-resume]
+ *                        [--permission yolo|auto] [--effort <档位>] [--allow-auto] [--session <id>] [--force-resume]
  *                        [--new-session] [--conv-id <id>] [--allow-concurrent] [--timeout <s>]
  *   node run-kimi.mjs status [<workspace>] [--conv-id <id>] [--all]
  *   node run-kimi.mjs stop [<workspace>] [--run-id <id>] [--all]
  *   node run-kimi.mjs bind --conv-id <id> <workspace> [--model <alias>] [--permission yolo|auto]
- *                        [--session <id>] [--session-title <t>] [--force-resume]
+ *                        [--effort <档位>] [--session <id>] [--session-title <t>] [--force-resume]
  *   node run-kimi.mjs bind --conv-id <id> --clear        解除绑定（「仅用 Antigravity」/「结束协同」）
  *   node run-kimi.mjs show-session <sessionId> [--turns N] [--max-chars N] [--model <alias>]
  *
@@ -63,8 +63,10 @@ import {
   readStatus,
   readWireTurns,
   reconcileRuns,
+  resolveEffort,
   resolveSessionModel,
   sameDir,
+  setConfigThinkingEffort,
   setConversation,
   setWorkspaceDefault,
   sleepSync,
@@ -96,6 +98,7 @@ const VALUE_FLAGS = new Set([
   "prompt",
   "prompt-file",
   "permission",
+  "effort",
   "session",
   "conv-id",
   "timeout",
@@ -111,12 +114,12 @@ const SHORT_FLAGS = { "-m": "model", "-p": "prompt", "-S": "session", "-w": "wor
 
 const USAGE = `用法：
   run-kimi.mjs run <workspace> --model <alias> (--prompt <text> | --prompt-file <path>)
-                  [--permission yolo|auto] [--allow-auto] [--session <id>] [--force-resume]
+                  [--permission yolo|auto] [--effort <档位>] [--allow-auto] [--session <id>] [--force-resume]
                   [--new-session] [--conv-id <id>] [--allow-concurrent] [--timeout <s>]
   run-kimi.mjs status [<workspace>] [--conv-id <id>] [--all]
   run-kimi.mjs stop [<workspace>] [--run-id <id>] [--all]
   run-kimi.mjs bind --conv-id <id> <workspace> [--model <alias>] [--permission yolo|auto]
-                  [--session <id>] [--session-title <t>] [--force-resume]
+                  [--effort <档位>] [--session <id>] [--session-title <t>] [--force-resume]
   run-kimi.mjs bind --conv-id <id> --clear
   run-kimi.mjs show-session <sessionId> [--turns N] [--max-chars N] [--model <alias>]`;
 
@@ -373,6 +376,20 @@ function drainTail(reader) {
   return text.trim() ? [text] : [];
 }
 
+/** 按 --effort → 绑定/项目记忆回退解析思考档位，并在显式传入不合法或模型不支持时写入 warnings。 */
+function selectModelEffort(requestedEffort, fallbackEffort, model, warnings) {
+  if (!model.supportEfforts?.length) {
+    if (requestedEffort) warnings.push(`模型 ${model.alias} 不支持切换思考档位，已忽略 --effort ${requestedEffort}`);
+    return null;
+  }
+  const candidate = requestedEffort || fallbackEffort || "";
+  const effort = candidate ? resolveEffort(candidate, model) : null;
+  if (requestedEffort && !effort) {
+    warnings.push(`思考档位「${requestedEffort}」不在模型 ${model.alias} 的可用档位（${model.supportEfforts.join("、")}）中，已忽略`);
+  }
+  return effort;
+}
+
 async function cmdRun(options, positionals) {
   const workspace = resolveWorkspace(options, positionals);
   if (!requireDirectory(workspace)) {
@@ -418,7 +435,7 @@ async function cmdRun(options, positionals) {
     return blocked("PROMPT_TOO_LONG", "任务指令超过 512KB，超出命令行参数长度限制", "请把长内容写入工作区内的文件，在指令中引用该文件路径。");
   }
 
-  // 3) 权限档位：--permission → 对话绑定 → 工作区记忆（新项目默认 yolo）
+  // 3) 权限档位：--permission → 对话绑定 → 工作区记忆（新项目默认 auto）
   if (!kimiInstalled()) {
     return blocked(
       "KIMI_NOT_FOUND",
@@ -426,11 +443,15 @@ async function cmdRun(options, positionals) {
       "请先安装 Kimi Code CLI（或用环境变量 KIMI_BIN 指定可执行文件路径），再运行 scripts/doctor.sh 体检。",
     );
   }
-  const permissionMode = str(options.permission || binding?.permissionMode || getWorkspaceDefault(status, workspace, config).permissionMode);
+  let permissionMode = str(options.permission || binding?.permissionMode || getWorkspaceDefault(status, workspace, config).permissionMode);
   if (!PERMISSION_MODES.includes(permissionMode)) {
     return blocked("PERMISSION_INVALID", `权限档位只能是 yolo 或 auto，收到「${permissionMode}」`, "去掉 --permission 沿用项目记忆值，或改为 --permission yolo / --permission auto。");
   }
   const capabilities = getCliCapabilities({ save: true });
+  if (!options.permission && permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
+    permissionMode = "auto";
+    warnings.push("当前 CLI 不支持 --yolo，旧的项目或对话记忆已改为 auto（全自动，不拦截高危动作）。");
+  }
   let permissionArgs;
   let permissionDowngraded = false;
   if (permissionMode === "auto") {
@@ -451,6 +472,10 @@ async function cmdRun(options, positionals) {
     warnings.push(`已按 --allow-auto 以 auto 权限运行：${capabilities.note}`);
   }
   const effectivePermissionMode = permissionArgs.includes("--yolo") ? "yolo" : "auto";
+
+  // 3.5) 思考档位：--effort → 对话绑定 → 项目记忆；模型不支持时置空且绝不改 config.toml
+  const requestedEffort = str(options.effort).trim();
+  const effort = selectModelEffort(requestedEffort, str(binding?.effort) || getWorkspaceDefault(status, workspace, config).effort, model, warnings);
 
   // 4) 会话：--session → 对话绑定；并做跨模型防串台
   let sessionId = options["new-session"] ? "" : str(options.session || binding?.sessionId).trim();
@@ -493,6 +518,13 @@ async function cmdRun(options, positionals) {
   const baseline = gitSnapshot(workspace);
   const fingerprint = fingerprintDirtyFiles(workspace, baseline.status);
 
+  // 6.5) 启动 Kimi 之前把生效档位同步进 config.toml 的 [thinking].effort（仅模型支持且有值时）
+  let effortSync = null;
+  if (effort) {
+    effortSync = setConfigThinkingEffort(effort, config.configPath, { supportEfforts: model.supportEfforts });
+    if (!effortSync.ok) warnings.push(`思考档位写入 config.toml 失败（${effortSync.reason}${effortSync.message ? `：${effortSync.message}` : ""}）：本次仍按 ${effort} 记录`);
+  }
+
   // 7) 登记任务；在锁内再核对一次，避免两个派活同时通过第 5 步
   pruneLogFiles();
   const runId = makeRunId();
@@ -524,6 +556,8 @@ async function cmdRun(options, positionals) {
         effectivePermissionMode,
         permissionDowngraded,
         permissionNote: capabilities.note,
+        effort,
+        effortSynced: Boolean(effortSync?.ok),
         cliVersion: capabilities.kimiVersion || null,
         sessionId: resumedSession ? sessionId : null,
         resumedSession,
@@ -553,6 +587,8 @@ async function cmdRun(options, positionals) {
         stopRequested: false,
       };
       current.runs[runId] = run;
+      // 先把生效档位落进对话绑定：即使监督进程中途退出，绑定里也留着这次选定的档位
+      if (convId && getConversation(current, convId)) setConversation(current, convId, { effort: effort || null });
       syncActiveRun(current);
       pruneRuns(current);
       pruneConversations(current);
@@ -762,10 +798,10 @@ async function cmdRun(options, positionals) {
       current.runs[runId] = run;
       syncActiveRun(current);
       current.lastRun = run;
-      // 按工作区记住这次使用的模型与“用户选定”的权限档位（--allow-auto 的一次性降级不写入记忆）
-      setWorkspaceDefault(current, workspace, { model: model.alias, permissionMode });
+      // 按工作区记住这次使用的模型、“用户选定”的权限档位与思考档位（--allow-auto 的一次性降级不写入记忆）
+      setWorkspaceDefault(current, workspace, { model: model.alias, permissionMode, effort: effort || null });
       if (convId && getConversation(current, convId)) {
-        setConversation(current, convId, { workspace, model: model.alias, permissionMode, sessionId: run.sessionId || null });
+        setConversation(current, convId, { workspace, model: model.alias, permissionMode, effort: effort || null, sessionId: run.sessionId || null });
       }
       return true;
     });
@@ -808,7 +844,7 @@ function cmdStatus(options, positionals) {
       active: active.map((run) => publicRun(run, 12)),
       lastRun: publicRun(status.lastRun, 12),
       concurrency: workspace ? detectWorkspaceConflicts(workspace, { ignorePids: [process.pid], status }) : null,
-      capabilities: status.cliCapabilities || getCliCapabilities({ save: true }),
+      capabilities: getCliCapabilities({ status, save: true }),
       reconciled: reconciled.map((run) => run.runId),
     },
     EXIT_OK,
@@ -927,13 +963,23 @@ function cmdBind(options, positionals) {
   if (options.mode && options.mode !== "kimi") return usageError("--mode 只能是 kimi 或 antigravity-only");
 
   // 不带任何绑定参数：仅查询
-  if (!positionals.length && !options.workspace && !options.model && !options.session && !options.permission) {
-    return emit({ ok: true, subcommand: "bind", convId, binding: current, modelName: current ? modelLabel(findModel(config, current.model)) : null }, EXIT_OK);
+  if (!positionals.length && !options.workspace && !options.model && !options.session && !options.permission && !options.effort) {
+    return emit(
+      {
+        ok: true,
+        subcommand: "bind",
+        convId,
+        binding: current,
+        modelName: current ? modelLabel(findModel(config, current.model)) : null,
+        effort: current ? resolveEffort(current.effort, findModel(config, current.model)) : null,
+      },
+      EXIT_OK,
+    );
   }
 
   const workspace = normalizeWorkspace(positionals[0] || options.workspace || current?.workspace || process.cwd());
   if (!requireDirectory(workspace)) return blocked("WORKSPACE_NOT_FOUND", `工作区目录不存在：${workspace || "(空)"}`, "请把项目目录作为 bind 的参数传入。");
-  // 模型与权限：表单传入的值优先，否则取该项目上次的记忆（新项目为 k3.1-pro + yolo）
+  // 模型与权限：表单传入的值优先，否则取该项目上次的记忆（新项目为 k3.1-pro + auto）
   const defaults = getWorkspaceDefault(readStatus(), workspace, config);
   const modelAlias = str(options.model || defaults.model).trim();
   const model = findModel(config, modelAlias);
@@ -942,8 +988,13 @@ function cmdBind(options, positionals) {
       availableModels: config.models.map((m) => m.alias),
     });
   }
-  const permissionMode = str(options.permission || defaults.permissionMode);
+  let permissionMode = str(options.permission || defaults.permissionMode);
   if (!PERMISSION_MODES.includes(permissionMode)) return blocked("PERMISSION_INVALID", `权限档位只能是 yolo 或 auto，收到「${permissionMode}」`, "改为 --permission yolo 或 --permission auto。");
+
+  // 思考档位：--effort → 当前绑定 → 项目记忆；模型不支持时置空（绑定记录里也不留）
+  const requestedEffort = str(options.effort).trim();
+  const effortWarnings = [];
+  const effort = selectModelEffort(requestedEffort, str(current?.effort) || defaults.effort, model, effortWarnings);
 
   // 历史会话：校验归属目录，并按目标模型做防串台（不一致时默认按「新开独立会话」处理）
   let sessionId = "";
@@ -968,17 +1019,23 @@ function cmdBind(options, positionals) {
 
   const warnings = [];
   const capabilities = getCliCapabilities({ save: true });
+  if (!options.permission && permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
+    permissionMode = "auto";
+    warnings.push("当前 CLI 不支持 --yolo，旧的项目记忆已改为 auto（全自动，不拦截高危动作）。");
+  }
   if (permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
     warnings.push(`当前 Kimi CLI ${capabilities.kimiVersion || ""} 的 -p 模式不支持 --yolo：按此档位派活会被拦截，需经用户确认后改用 auto`);
   }
+  warnings.push(...effortWarnings);
   const binding = updateStatus((status) => {
-    // 按工作区记住这次选用的模型与权限
-    setWorkspaceDefault(status, workspace, { model: model.alias, permissionMode });
+    // 按工作区记住这次选用的模型、权限与思考档位
+    setWorkspaceDefault(status, workspace, { model: model.alias, permissionMode, effort: effort || null });
     const saved = setConversation(status, convId, {
       workspace,
       projectName: path.basename(workspace) || workspace,
       model: model.alias,
       permissionMode,
+      effort: effort || null,
       mode: "kimi",
       sessionId: sessionId || null,
       sessionTitle: sessionTitle || null,
@@ -992,6 +1049,15 @@ function cmdBind(options, positionals) {
       subcommand: "bind",
       convId,
       binding,
+      effort,
+      effortInfo: {
+        requested: requestedEffort || null,
+        effective: effort,
+        supportEfforts: model.supportEfforts,
+        defaultEffort: model.defaultEffort,
+        // 绑定只写记录；config.toml 的 [thinking].effort 在派活启动 Kimi 前同步
+        configSynced: false,
+      },
       model: {
         alias: model.alias,
         displayName: model.displayName,

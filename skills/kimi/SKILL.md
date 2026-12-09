@@ -20,7 +20,7 @@ description: >-
 - **消息只有 `/kimi [表单已选]`**（控制台未能同步的降级路径）或**用户口头指定**了项目/模型/权限：执行一次 `bind`：
 
 ```bash
-# 新开独立会话（--model / --permission 省略时沿用该项目上次的记忆，新项目为 k3.1-pro + yolo）
+# 新开独立会话（--model / --permission 省略时沿用该项目上次的记忆，新项目为 k3.1-pro + auto）
 node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto
 
 # 接续某条 Kimi 历史会话（会做模型一致性校验，不一致时默认按新开会话处理并在 notices 里说明）
@@ -30,7 +30,8 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --turns 4
 ```
 
-- `bind` 返回的 `warnings` 提示“当前 CLI 不支持 --yolo”时，说明该项目绑定的是 yolo 档位，派活会被拦截——按下方「权限档位」处理。
+- `bind` 返回的 `warnings` 会说明旧权限记忆的迁移，或显式绑定的 yolo 与当前 CLI 不兼容。
+- **思考档位（可选）**：模型在 `config.toml` 里声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low` / `high` / `max`）把档位写进对话绑定与项目记忆；`bind` 返回的 `effort` 字段是最终生效值（模型不支持或取值非法时为 `null` 并在 `warnings` 说明）。`config.toml` 的 `[thinking].effort` 由派活脚本在**启动 Kimi 之前**同步（带锁、原子写回、只改这一行）；模型不支持档位时脚本不会碰 `config.toml`。
 - 查看可用模型：`node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/kimi-lib.mjs models`（动态读取 `~/.kimi-code/config.toml`，标注云端/本地与上下文大小）。
 
 ---
@@ -64,6 +65,9 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 
 # 指定续聊某条会话 / 限制最长运行时间（秒）
 node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --session "session_xxx" --timeout 600 --prompt "<任务指令>"
+
+# 临时指定思考档位（省略时沿用对话绑定 / 项目记忆；模型不支持时忽略且不改 config.toml）
+node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --effort max --prompt "<任务指令>"
 ```
 
 - 脚本会阻塞到 Kimi 结束并输出一个 JSON（stdout），长任务可让 `run_command` 在 10 秒后转后台、完成时通知；`toolSummary` 用简短中文（如「交由 Kimi 执行」「导入 Kimi 历史」「同步 Kimi 控制台」）。
@@ -111,10 +115,11 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 
 ## 权限与安全
 
-- **默认 `--yolo`**（常规修改自动、高危动作拦截）；Kimi CLI 2.9.0 的 `-p` 非交互模式实际只支持 `auto`，所以脚本在 yolo 档位上会拦截并要求用户确认，绝不静默降级。切换档位由用户在控制台完成，或用 `bind --permission auto|yolo`。
+- **默认 `auto`**（全自动，不拦截高危动作）。CLI 的 `-p` 模式不支持 `--yolo` 时，控制台隐藏权限选择器；未显式指定权限的旧 yolo 项目或对话记忆会迁移为 auto 并提示。显式传 `--permission yolo` 仍会被拦截，须征得同意后加 `--allow-auto`；支持权限参数的 CLI 会显示选择器。切换档位也可使用 `bind --permission auto|yolo`。
 - **并发拦截**：派活前检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中即拒绝，避免两个 Agent 互相覆盖改动。
 - **Git 基线**：派活前记录 `git status --short`，结束后对比得出本次改动的文件清单；本来就有未提交改动的文件若被再次修改，也能识别出来。
-- **项目记忆**：按工作区自动记住上次使用的模型与权限档位（代码仓库用云端编码模型、写作目录用本地模型互不干扰）。
+- **项目记忆**：按工作区自动记住上次使用的模型、权限档位与思考档位（代码仓库用云端编码模型、写作目录用本地模型互不干扰）。
+- **思考档位**：只在模型声明了 `support_efforts` 时生效；派活前脚本把生效档位写进 `config.toml` 的 `[thinking].effort`（只改这一行，其余配置与注释原样保留），不支持的模型既不记录也不改文件。
 
 ## 环境体检
 

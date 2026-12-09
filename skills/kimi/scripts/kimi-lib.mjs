@@ -7,9 +7,11 @@
  *   3. readStatus()/updateStatus()  原子读写 ~/.kimi-code/antigravity-kimi-status.json
  *   4. detectWorkspaceConflicts()   同工作区并发 Kimi 进程检测（状态文件 + ps/lsof + 锁文件）
  *   5. scanWire()/readWireTurns()   读取会话 wire.jsonl（防串台比对、历史回合）
+ *      readFirstUserPrompt()    只读 wire.jsonl 头部取第一条用户消息（无标题会话的兜底摘要）
  *   6. createRunProgress() + applyStreamEvent()   解读 stream-json 事件，维护步骤、日志与错误
  *   7. gitSnapshot()            Git 基线与改动摘要
  *   8. reconcileRuns()          收口“监督进程已退出”的遗留任务（按落盘日志补采结果）
+ *   9. setConfigThinkingEffort() 安全局部更新 config.toml 的 [thinking].effort（带锁 + 原子写回）
  *
  * 本文件只被 import，不产生任何副作用；直接执行时提供只读诊断子命令：
  *   node kimi-lib.mjs models | sessions [--limit N] [--cwd DIR] | status
@@ -29,7 +31,7 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 export const DEFAULT_MODEL = "kimi-code/k3.1-pro";
-export const DEFAULT_PERMISSION = "yolo";
+export const DEFAULT_PERMISSION = "auto";
 export const PERMISSION_MODES = Object.freeze(["yolo", "auto"]);
 export const STATUS_SCHEMA_VERSION = 1;
 export const MAX_TRACKED_RUNS = 30;
@@ -592,9 +594,12 @@ class TomlParser {
 
 /**
  * 解析 Kimi 配置，返回：
- *   { configPath, defaultModel, defaultPermissionMode, models, providers, modelCount, localCount, cloudCount, warnings }
+ *   { configPath, defaultModel, defaultPermissionMode, thinking, thinkingEffort, models, providers,
+ *     modelCount, localCount, cloudCount, warnings }
  * 每个 model：{ alias, displayName, provider, providerType, baseUrl, model, maxContextSize,
  *               supportEfforts, defaultEffort, capabilities, isLocal, kind: "cloud"|"local" }
+ * thinking：config.toml 里 [thinking] 段的只读快照 { enabled, effort }（缺段时为 null）；
+ * thinkingEffort：全局当前思考档位（未配置时为 null）。
  */
 export function parseKimiConfig(opts = {}) {
   const configPath = opts.configPath || paths().config;
@@ -645,11 +650,19 @@ export function parseKimiConfig(opts = {}) {
     warnings.push(`default_model「${defaultModel}」不在 [models.*] 中`);
   }
 
+  // [thinking] 段只读快照：控制台与派活脚本据此展示/同步当前思考档位
+  const thinkingTable = isTable(toml.thinking) ? toml.thinking : null;
+  const thinking = thinkingTable
+    ? { enabled: thinkingTable.enabled === true ? true : thinkingTable.enabled === false ? false : null, effort: str(pick(thinkingTable, "effort")) || null }
+    : null;
+
   const localCount = models.filter((m) => m.isLocal).length;
   return {
     configPath,
     defaultModel,
     defaultPermissionMode,
+    thinking,
+    thinkingEffort: thinking?.effort || null,
     models,
     providers,
     modelCount: models.length,
@@ -673,6 +686,139 @@ export function suggestModels(config, input) {
     .filter((m) => parts.some((part) => m.alias.toLowerCase().includes(part)))
     .slice(0, 6)
     .map((m) => m.alias);
+}
+
+// ---------------------------------------------------------------------------
+// 思考档位（[thinking].effort）
+// ---------------------------------------------------------------------------
+
+/** 档位取值只允许字母数字与 . _ -，避免把引号、换行等写进 config.toml。 */
+const EFFORT_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** 规范化档位取值：非法（空、含特殊字符）一律返回空串。 */
+export function normalizeEffort(value) {
+  const text = str(value).trim();
+  return EFFORT_VALUE_RE.test(text) ? text : "";
+}
+
+/** 在已知模型时校验档位是否可用；模型未知（无 config）时只做格式校验。 */
+export function resolveEffort(value, model) {
+  const effort = normalizeEffort(value);
+  if (!effort) return null;
+  if (!model) return effort;
+  const supported = Array.isArray(model.supportEfforts) ? model.supportEfforts.map((item) => str(item).trim()).filter(Boolean) : [];
+  return supported.includes(effort) ? effort : null;
+}
+
+/** 只读读取 config.toml 当前的全局思考档位（文件缺失或语法错误时返回 null）。 */
+export function readConfigThinkingEffort(configPath = paths().config) {
+  try {
+    const toml = parseToml(stripBom(fs.readFileSync(configPath, "utf8")));
+    return isTable(toml.thinking) ? str(pick(toml.thinking, "effort")) || null : null;
+  } catch {
+    return null;
+  }
+}
+
+const THINKING_HEADER_RE = /^[ \t]*\[[ \t]*thinking[ \t]*\][ \t]*(?:#.*)?$/;
+const ANY_TABLE_HEADER_RE = /^[ \t]*\[/;
+const EFFORT_LINE_RE = /^([ \t]*effort[ \t]*=[ \t]*)([^#]*?)([ \t]*(?:#.*)?)$/;
+
+/**
+ * 顶部插入 [thinking] 段是否安全：只有当文件里第一个有效行就是表头（或全是注释/空行）时才安全。
+ * 否则根级键值对（如 default_model）会被新插入的表头吞进 [thinking] 段，改用文件末尾追加。
+ */
+function canPrependThinkingBlock(lines) {
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text || text.startsWith("#")) continue;
+    return ANY_TABLE_HEADER_RE.test(text);
+  }
+  return true;
+}
+
+/**
+ * 纯文本变换：把 [thinking] 段下的 effort 改成 value，其余内容（注释、格式、其它段）逐字保留。
+ * - 段内已有 effort 行：只替换该行的值部分（保留缩进与行尾注释）。
+ * - 段存在但没有 effort 行：紧跟表头插入一行。
+ * - 段不存在：安全时在文件顶部追加整段，否则追加到文件末尾（顶部插入会把根级键吞进新段）。
+ */
+export function applyThinkingEffort(text, value) {
+  const src = String(text ?? "");
+  const eol = src.includes("\r\n") ? "\r\n" : "\n";
+  const lines = src.split(/\r?\n/);
+  const headerIndex = lines.findIndex((line) => THINKING_HEADER_RE.test(line));
+
+  if (headerIndex >= 0) {
+    let end = lines.length;
+    for (let i = headerIndex + 1; i < lines.length; i += 1) {
+      if (ANY_TABLE_HEADER_RE.test(lines[i])) {
+        end = i;
+        break;
+      }
+    }
+    for (let i = headerIndex + 1; i < end; i += 1) {
+      const match = EFFORT_LINE_RE.exec(lines[i]);
+      if (!match) continue;
+      const replaced = `${match[1]}"${value}"${match[3]}`;
+      if (replaced === lines[i]) return src;
+      const out = lines.slice();
+      out[i] = replaced;
+      return out.join(eol);
+    }
+    const out = lines.slice();
+    out.splice(headerIndex + 1, 0, `effort = "${value}"`);
+    return out.join(eol);
+  }
+
+  const block = ["[thinking]", "enabled = true", `effort = "${value}"`];
+  if (canPrependThinkingBlock(lines)) {
+    const out = block.concat(lines);
+    if (out[block.length] !== "") out.splice(block.length, 0, "");
+    return out.join(eol);
+  }
+  const out = lines.slice();
+  if (out.length && out[out.length - 1].trim() !== "") out.push("");
+  out.push(...block);
+  return out.join(eol);
+}
+
+/**
+ * 安全局部更新 config.toml 的 [thinking].effort：带锁 + 原子写回，只改这一行。
+ * 仅允许写入 supportEfforts 中的合法值；effort 为空/未指定、或模型没有可用档位时一律跳过，不触碰文件。
+ * 返回 { ok, changed, effort, reason, path }；任何失败都不会留下半截文件。
+ */
+export function setConfigThinkingEffort(effort, configPath = paths().config, opts = {}) {
+  const value = normalizeEffort(effort);
+  if (!value) return { ok: false, changed: false, effort: null, reason: "empty" };
+  const allowed = (Array.isArray(opts.supportEfforts) ? opts.supportEfforts : []).map((item) => str(item).trim()).filter(Boolean);
+  if (!allowed.length) return { ok: false, changed: false, effort: null, reason: "unsupported-model" };
+  if (!allowed.includes(value)) return { ok: false, changed: false, effort: null, reason: "not-allowed", supportEfforts: allowed };
+  if (!fs.existsSync(configPath)) return { ok: false, changed: false, effort: null, reason: "missing-config" };
+
+  try {
+    return withFileLock(
+      `${configPath}.lock`,
+      () => {
+        const original = fs.readFileSync(configPath, "utf8");
+        const next = applyThinkingEffort(original, value);
+        if (next === original) return { ok: true, changed: false, effort: value, reason: "unchanged", path: configPath };
+        let mode = 0o600;
+        try {
+          mode = fs.statSync(configPath).mode & 0o777;
+        } catch {
+          // 取不到权限时按仅本人可读写
+        }
+        const tmp = `${configPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+        fs.writeFileSync(tmp, next, { encoding: "utf8", mode });
+        fs.renameSync(tmp, configPath);
+        return { ok: true, changed: true, effort: value, reason: "updated", path: configPath };
+      },
+      { timeoutMs: opts.timeoutMs ?? 3000, staleMs: opts.staleMs ?? 5000 },
+    );
+  } catch (error) {
+    return { ok: false, changed: false, effort: null, reason: "write-failed", message: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -946,6 +1092,92 @@ export function scanWire(sessionDir, { types = [], tailBytes = null } = {}) {
   return events;
 }
 
+// 钩子注入块与系统提醒块：它们混在 turn.prompt.input 里，不是用户真正写的正文
+const HOOK_BLOCK_RE = /<hook_result[\s\S]*?<\/hook_result>/gi;
+const REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+
+/** 剥离注入块，只留用户正文。 */
+function stripInjectedBlocks(text) {
+  return str(text).replace(HOOK_BLOCK_RE, "").replace(REMINDER_BLOCK_RE, "");
+}
+
+/**
+ * 取 turn.prompt.input 里的用户正文：
+ * 跳过 meta.source 含 hook 的注入项（钩子注入块常排在第一项），并剥离残留的注入块与系统提醒块。
+ */
+function userInputText(input) {
+  if (typeof input === "string") return stripInjectedBlocks(input).trim();
+  if (!Array.isArray(input)) return "";
+  return input
+    .filter((part) => part && part.type === "text" && typeof part.text === "string" && !str(part.meta?.source).toLowerCase().includes("hook"))
+    .map((part) => stripInjectedBlocks(part.text))
+    .filter((text) => text.trim())
+    .join("\n")
+    .trim();
+}
+
+/** 一行 wire 事件若是「用户发起的 turn.prompt」则返回其文本，否则返回空串。 */
+function userPromptFromWireLine(line) {
+  // 先做子串粗筛：绝大多数行不是 turn.prompt，省掉 JSON.parse
+  if (!line || !line.includes('"turn.prompt"')) return "";
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return "";
+  }
+  if (!isTable(event) || event.type !== "turn.prompt" || event.origin?.kind !== "user") return "";
+  return userInputText(event.input);
+}
+
+// 只读文件头部这么多字节找第一条用户消息：够覆盖首轮对话，又不会为了一个标题去扫超大日志
+const WIRE_HEAD_BYTES = 256 * 1024;
+
+/**
+ * 轻量提取会话的第一条用户消息，作为无标题会话的兜底展示摘要。
+ * 只读 wire.jsonl 头部（默认最多 256KB）、命中即停，不解析整份日志；
+ * 返回值已去掉换行与多余空白并截断到 maxChars（超出部分以 … 结尾），读不到时返回空串。
+ */
+export function readFirstUserPrompt(sessionDir, { maxBytes = WIRE_HEAD_BYTES, maxChars = 48 } = {}) {
+  if (!sessionDir) return "";
+  const file = path.join(sessionDir, "agents", "main", "wire.jsonl");
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch {
+    return "";
+  }
+  try {
+    const limit = Math.min(fs.fstatSync(fd).size, Math.max(4096, maxBytes));
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit));
+    const decoder = new StringDecoder("utf8");
+    let pos = 0;
+    let rest = "";
+    while (pos < limit) {
+      const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - pos), pos);
+      if (read <= 0) break;
+      pos += read;
+      const lines = (rest + decoder.write(chunk.subarray(0, read))).split("\n");
+      rest = lines.pop();
+      for (const line of lines) {
+        const text = userPromptFromWireLine(line);
+        if (text) return oneLine(text, maxChars);
+      }
+    }
+    const tail = rest + decoder.end();
+    const text = userPromptFromWireLine(tail);
+    return text ? oneLine(text, maxChars) : "";
+  } catch {
+    return "";
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // 文件描述符已关闭
+    }
+  }
+}
+
 /**
  * 读取会话最近若干回合的纯文本问答（供 show-session 与后续交接使用）。
  * 返回 [{ turnId, user, assistant, tools: [{ name, detail }], reason, durationMs, time }]。
@@ -958,16 +1190,9 @@ export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}
     if (!turns.has(key)) turns.set(key, { turnId, user: "", assistant: [], tools: [], reason: null, durationMs: null, time: time ?? null });
     return turns.get(key);
   };
-  const textOf = (content) =>
-    (Array.isArray(content) ? content : [])
-      .filter((part) => part && part.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n")
-      .trim();
-
   for (const event of scanWire(sessionDir, { types: ["turn.prompt", "context.append_loop_event", "turn.ended"] })) {
     if (event.type === "turn.prompt" && event.origin?.kind === "user") {
-      const text = textOf(event.input);
+      const text = userInputText(event.input);
       if (text) getTurn(event.turnId, event.time).user = text;
     } else if (event.type === "context.append_loop_event") {
       const inner = event.event;
@@ -1109,6 +1334,49 @@ const DENIAL_PATTERNS = [
   /matches a sensitive-file pattern/i,
 ];
 
+// 只读工具：它们的返回正文就是文件内容/搜索结果，里面碰巧出现拒绝关键词不算被拦截
+const READ_ONLY_TOOLS = new Set([
+  "read",
+  "readmediafile",
+  "glob",
+  "grep",
+  "ls",
+  "tree",
+  "todolist",
+  "todoread",
+  "tasklist",
+  "taskoutput",
+  "websearch",
+  "fetchurl",
+  "notebookread",
+]);
+
+// 真正的拒绝响应都很短；超过这个长度基本是文件正文或命令输出
+const DENIAL_MAX_LENGTH = 500;
+
+/** 正文是否像“带行号的文件内容 / 长输出”：这类内容里的关键词不作为拦截依据。 */
+function looksLikeFileContent(text) {
+  if (!text) return false;
+  if (text.length > DENIAL_MAX_LENGTH) return true;
+  const lines = text.split("\n");
+  if (lines.length < 3) return false;
+  const numbered = lines.filter((line) => /^[ \t]*\d+[→\t:]/.test(line)).length;
+  return numbered >= Math.min(3, lines.length);
+}
+
+/**
+ * 判定一条 tool 结果是否属于权限拦截：
+ *   - 事件明确标记错误（is_error）且命中拒绝话术 → 拦截；
+ *   - 否则只有“短消息 + 命中拒绝话术 + 不是文件内容 + 不是只读工具正文”才算拦截。
+ */
+export function isDeniedToolResult(event, resultText, toolName = "") {
+  const text = str(resultText);
+  if (!DENIAL_PATTERNS.some((pattern) => pattern.test(text))) return false;
+  if (event?.is_error === true) return true;
+  if (toolName && READ_ONLY_TOOLS.has(String(toolName).toLowerCase())) return false;
+  return !looksLikeFileContent(text);
+}
+
 export function createRunProgress() {
   return {
     sessionId: null,
@@ -1122,6 +1390,7 @@ export function createRunProgress() {
     steps: [],
     step: "等待 Kimi 首个响应…",
     logs: [],
+    toolCallNames: {},
   };
 }
 
@@ -1187,10 +1456,13 @@ export function applyStreamEvent(progress, event) {
     setProgressStep(progress, `重试中（${event.error_name || "unknown"}）…`);
   } else if (event.role === "assistant" && Array.isArray(event.tool_calls)) {
     const names = [];
+    if (!isTable(progress.toolCallNames)) progress.toolCallNames = {};
     for (const call of event.tool_calls) {
       progress.toolCalls += 1;
       const name = call?.function?.name || "tool";
       names.push(name);
+      const callId = str(call?.id);
+      if (callId) progress.toolCallNames[callId] = name;
       const detail = toolDetail(call?.function?.arguments);
       appendRunLog(progress, "tool", `${name}${detail ? ` ${detail}` : ""}`);
     }
@@ -1203,9 +1475,11 @@ export function applyStreamEvent(progress, event) {
   } else if (event.role === "tool") {
     const resultText = toolResultText(event.content);
     appendRunLog(progress, "result", resultText);
-    if (DENIAL_PATTERNS.some((pattern) => pattern.test(resultText))) {
+    const callId = str(event.tool_call_id);
+    const toolName = isTable(progress.toolCallNames) ? str(progress.toolCallNames[callId]) : "";
+    if (isDeniedToolResult(event, resultText, toolName)) {
       progress.intercepted = true;
-      progress.interceptions.push({ toolCallId: event.tool_call_id, message: oneLine(resultText, 240) });
+      progress.interceptions.push({ toolCallId: event.tool_call_id, toolName: toolName || null, message: oneLine(resultText, 240) });
     }
     setProgressStep(progress, "读取工具结果…");
   }
@@ -1280,10 +1554,29 @@ export function writeStatusAtomic(status) {
   return status;
 }
 
-/** 简单互斥锁：O_EXCL 创建锁文件，超时后放弃；锁文件超过 staleMs 视为残留并强制接管。 */
+/** 读取锁文件里的 `<pid>:<token>`；文件不存在或内容不可解析时返回 { pid: null, token: "" }。 */
+function readLockInfo(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const match = /^\s*(\d+)\s*:\s*(\S*)/.exec(raw);
+    return { pid: match ? Number(match[1]) : null, token: match ? match[2] : "", raw };
+  } catch {
+    return { pid: null, token: "", raw: "" };
+  }
+}
+
+/**
+ * 互斥锁：O_EXCL 创建锁文件并写入 `<pid>:<随机 token>`，超时后放弃。
+ * 锁文件超过 staleMs 时先看持有者 PID：
+ *   - PID 仍存活且未超过硬上限（max(staleMs * 6, 30000)）→ 视为“持有者只是慢”，不接管，继续等；
+ *   - PID 已死、读不到 PID 且已过硬上限、或已超过硬上限 → 清理残留并接管。
+ * 释放时先核对锁文件里的 token 仍是自己，再 unlink，避免误删已被别人接管的新锁。
+ */
 export function withFileLock(lockPath, fn, { timeoutMs = 3000, staleMs = 5000 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
+  const hardCapMs = Math.max(staleMs * 6, 30000);
+  const token = `${process.pid.toString(36)}${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   let fd = null;
   for (;;) {
     try {
@@ -1292,9 +1585,16 @@ export function withFileLock(lockPath, fn, { timeoutMs = 3000, staleMs = 5000 } 
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          continue;
+        const age = Date.now() - fs.statSync(lockPath).mtimeMs;
+        if (age > staleMs) {
+          const info = readLockInfo(lockPath);
+          const overHardCap = age > hardCapMs;
+          // 持有者活着且还没到硬上限：不接管；PID 已死、读不到 PID 但已过硬上限、已过硬上限：清理残留
+          const canTakeOver = overHardCap || (info.pid !== null && !isPidAlive(info.pid));
+          if (canTakeOver) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
         }
       } catch {
         // 锁文件刚好被释放，直接重试
@@ -1307,8 +1607,10 @@ export function withFileLock(lockPath, fn, { timeoutMs = 3000, staleMs = 5000 } 
       sleepSync(15);
     }
   }
+  let wrote = false;
   try {
-    fs.writeFileSync(fd, `${process.pid}\n`);
+    fs.writeFileSync(fd, `${process.pid}:${token}\n`);
+    wrote = true;
     return fn();
   } finally {
     try {
@@ -1317,9 +1619,12 @@ export function withFileLock(lockPath, fn, { timeoutMs = 3000, staleMs = 5000 } 
       // 文件描述符已关闭
     }
     try {
-      fs.unlinkSync(lockPath);
+      // 只有锁文件仍是自己那把锁时才删：已被别的进程接管的新锁不能动。
+      // 自己还没来得及写内容（写入失败）时锁文件是空的，那把锁同样属于自己。
+      const info = readLockInfo(lockPath);
+      if (info.token === token || (!wrote && !info.token && info.pid === null)) fs.unlinkSync(lockPath);
     } catch {
-      // 锁文件已被接管
+      // 锁文件已被接管或已被清理
     }
   }
 }
@@ -1425,16 +1730,52 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   };
 }
 
+const DEFAULT_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** 无锁筛选“监督进程与 Kimi 都已不在（或早已超过上限）”的候选遗留任务。 */
+export function selectOrphanCandidates(status, { maxAgeMs = DEFAULT_ORPHAN_MAX_AGE_MS } = {}) {
+  const candidates = [];
+  for (const run of activeRuns(status)) {
+    const kimiAlive = run.pid ? isPidAlive(run.pid) : false;
+    const supervisorAlive = run.supervisorPid ? isPidAlive(run.supervisorPid) : false;
+    const tooOld = maxAgeMs > 0 && Date.now() - (run.startedAt || Date.now()) > maxAgeMs;
+    if (!tooOld && (kimiAlive || supervisorAlive)) continue;
+    candidates.push(run);
+  }
+  return candidates;
+}
+
 /**
  * 收口遗留任务并落盘（run / status / stop 与控制台状态接口共用），返回本次收口的记录。
+ * 耗时的日志解析与 Git 快照放在锁外：先无锁读状态挑出候选并算好结果，再用短锁原子合并写回，
+ * 写回前二次确认该任务仍处于 starting/running 且期间没被别的进程更新过。
  * lastRun 只在收口的任务确实更新时才替换，避免旧任务顶掉最近一次结果。
  */
 export function reconcileRuns() {
   try {
+    const snapshot = readStatus();
+    const candidates = selectOrphanCandidates(snapshot);
+    if (!candidates.length) return [];
+    const computed = candidates.map((run) => ({ source: run, finished: finalizeOrphan(run) }));
     return updateStatus((status) => {
-      const changed = reconcileStaleRuns(status, (run) => finalizeOrphan(run));
+      const changed = [];
+      for (const { source, finished } of computed) {
+        const saved = status.runs[source.runId];
+        const tracked = isTable(saved)
+          ? saved
+          : isTable(status.activeRun) && status.activeRun.runId === source.runId
+            ? status.activeRun
+            : null;
+        if (!tracked) continue;
+        if (tracked.status !== "starting" && tracked.status !== "running") continue;
+        // 期间被别的进程写过（监督进程还在收口、或已被 stop 收口）：不覆盖
+        if ((tracked.updatedAt || 0) !== (source.updatedAt || 0)) continue;
+        status.runs[source.runId] = finished;
+        changed.push(finished);
+      }
       if (changed.length) {
-        const latest = changed.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))[0];
+        syncActiveRun(status);
+        const latest = changed.slice().sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))[0];
         if (!status.lastRun || (status.lastRun.finishedAt || 0) <= (latest.finishedAt || 0)) status.lastRun = latest;
       }
       return changed;
@@ -1453,27 +1794,36 @@ export function pruneRuns(status, max = MAX_TRACKED_RUNS) {
   return status;
 }
 
-/** 按工作区记住上次使用的模型与权限；新项目回退 kimi-code/k3.1-pro + yolo。 */
+/** 按工作区记住上次使用的模型、权限与思考档位；新项目回退 kimi-code/k3.1-pro + auto。 */
 export function getWorkspaceDefault(status, workspace, config = null) {
   const remembered = status.workspaceDefaults?.[workspaceKey(workspace)];
   const model = remembered && config && !findModel(config, remembered.model) ? null : remembered?.model;
+  const alias = model || DEFAULT_MODEL;
   return {
-    model: model || DEFAULT_MODEL,
+    model: alias,
     permissionMode: PERMISSION_MODES.includes(remembered?.permissionMode) ? remembered.permissionMode : DEFAULT_PERMISSION,
+    effort: resolveEffort(remembered?.effort, config ? findModel(config, alias) : null),
     remembered: Boolean(remembered),
   };
 }
 
-export function setWorkspaceDefault(status, workspace, { model, permissionMode } = {}) {
+/**
+ * effort 缺省（undefined）时保留原值；显式传 null / "" / 非法值时清除该字段。
+ */
+export function setWorkspaceDefault(status, workspace, { model, permissionMode, effort } = {}) {
   const key = workspaceKey(workspace);
   const previous = isTable(status.workspaceDefaults[key]) ? status.workspaceDefaults[key] : {};
-  status.workspaceDefaults[key] = {
-    ...previous,
-    ...(model ? { model } : {}),
-    ...(PERMISSION_MODES.includes(permissionMode) ? { permissionMode } : {}),
-    updatedAt: Date.now(),
-  };
-  return status.workspaceDefaults[key];
+  const next = { ...previous };
+  if (model) next.model = model;
+  if (PERMISSION_MODES.includes(permissionMode)) next.permissionMode = permissionMode;
+  if (effort !== undefined) {
+    const value = normalizeEffort(effort);
+    if (value) next.effort = value;
+    else delete next.effort;
+  }
+  next.updatedAt = Date.now();
+  status.workspaceDefaults[key] = next;
+  return next;
 }
 
 export function getConversation(status, convId) {
@@ -1482,19 +1832,27 @@ export function getConversation(status, convId) {
   return isTable(record) ? record : null;
 }
 
-export function setConversation(status, convId, binding) {
+/** 写入对话绑定：binding 里显式 undefined 的键不覆盖旧值；effort 缺省保留、null/"" 清除。 */
+export function setConversation(status, convId, binding = {}) {
   const key = normalizeConvId(convId);
   if (!key) throw new Error("缺少对话 ID（convId）");
   const now = Date.now();
   const previous = getConversation(status, key);
-  status.conversations[key] = {
-    ...previous,
-    ...binding,
-    convId: key,
-    boundAt: previous?.boundAt || now,
-    updatedAt: now,
-  };
-  return status.conversations[key];
+  const patch = {};
+  for (const [name, value] of Object.entries(binding || {})) {
+    if (value !== undefined) patch[name] = value;
+  }
+  const next = { ...previous, ...patch };
+  if (Object.hasOwn(patch, "effort")) {
+    const value = normalizeEffort(patch.effort);
+    if (value) next.effort = value;
+    else delete next.effort;
+  }
+  next.convId = key;
+  next.boundAt = previous?.boundAt || now;
+  next.updatedAt = now;
+  status.conversations[key] = next;
+  return next;
 }
 
 export function clearConversation(status, convId) {

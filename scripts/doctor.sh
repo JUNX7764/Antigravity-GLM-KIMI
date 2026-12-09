@@ -166,7 +166,7 @@ if command -v node >/dev/null 2>&1 && command -v kimi >/dev/null 2>&1; then
   elif [ "$CAPS_OK" = "1" ]; then
     ok "Kimi CLI ${CAPS_VER} 的 -p 模式支持 --yolo / --auto"
   else
-    warn "Kimi CLI ${CAPS_VER}：${CAPS_NOTE}。派活在 yolo 档位会被脚本拦截，须经用户确认后改用 auto。"
+    warn "Kimi CLI ${CAPS_VER}：${CAPS_NOTE}。默认按 auto 运行；显式请求 yolo 时会被拦截，须经用户确认后加 --allow-auto。"
   fi
 else
   warn "跳过：缺少 node 或 kimi"

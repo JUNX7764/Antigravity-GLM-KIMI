@@ -1,6 +1,6 @@
 {
   "display_name": "Kimi 控制台",
-  "description": "管理 Kimi 协同配置、历史会话和任务进度。",
+  "description": "Kimi 控制台：三个标签页分别管配置与会话、任务与对话、改动 Diff。",
   "command": "node",
   "args": ["server.mjs"],
   "restart_policy": "on-failure",

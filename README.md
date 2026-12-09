@@ -20,7 +20,11 @@ agy plugin validate --strict "$PWD"
 3. 大需求和架构调整先由 Antigravity 整理方案并等待拍板，已拍板范围内的小修由 Kimi 执行，之后由 Antigravity 复核。
 4. 运行时可查看进度、展开日志或停止任务；选择「仅用 Antigravity」会将最近历史及当前 Git 改动交接给 Antigravity，并解除当前对话绑定。
 
-切换到与历史会话不同的模型时默认新开会话，可明确勾选「强制续聊」。Kimi CLI 2.9.0 的 `-p` 非交互模式不接受 `--yolo`，实际派活会先征求是否切换为 `auto`；不会静默降低权限限制。模型思考深度来自 `config.toml`，控制台只读展示。
+切换到与历史会话不同的模型时默认新开会话，可明确勾选「强制续聊」。默认权限为 `auto`（全自动，不拦截高危动作）。Kimi CLI 2.9.0 的 `-p` 非交互模式不接受 `--yolo`，控制台因此隐藏权限选择器；未显式指定权限的旧 yolo 记忆会迁移为 auto 并提示。显式请求 `--permission yolo` 时仍会拦截，需确认后加 `--allow-auto`。
+
+### 思考档位
+
+模型在 `config.toml` 里声明了 `support_efforts` 时，控制台会出现「思考档位」分段开关（切换模型时自动重算可选项，不支持的模型会禁用并提示）。档位随绑定写入对话记录与项目记忆；派活启动 Kimi 之前，脚本会用带锁的原子写回把档位同步到 `config.toml` 的 `[thinking].effort`，只改这一行，其余配置、格式与注释逐字保留。模型没有 `support_efforts` 时档位置空，`config.toml` 不会被改动。命令行等价写法：`run-kimi.mjs bind|run … --effort <档位>`。
 
 ## 独立调试
 
