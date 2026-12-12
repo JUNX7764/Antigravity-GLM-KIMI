@@ -59,7 +59,7 @@ fi
 # ---------------------------------------------------------------------------
 section "2. 插件脚本语法"
 if command -v node >/dev/null 2>&1; then
-  for script in "$LIB" "$RUNNER" "$HOOK" \
+  for script in "$LIB" "$RUNNER" "$HOOK" "$ROOT/skills/kimi/scripts/effort.mjs" \
     "$ROOT/skills/kimi/scripts/update-check.mjs" "$ROOT/skills/kimi/scripts/update-plugin.mjs" \
     "$ROOT/scripts/prepare-install.mjs" "$ROOT/sidecars/kimi-console/history-worker.mjs" \
     "$ROOT/sidecars/kimi-console/server.mjs" "$ROOT/sidecars/kimi-console/handoff.mjs" "$ROOT/sidecars/kimi-console/console.js"; do

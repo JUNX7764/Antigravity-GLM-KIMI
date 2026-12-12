@@ -26,6 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
+import { createTaskHome, detectEffortSupport, planEffort, reapTaskHomes } from "./effort.mjs";
 
 import {
   DEFAULT_MODEL,
@@ -41,7 +42,6 @@ import {
   diffChangedFiles,
   finalizeOrphan,
   findModel,
-  effortIsolationReason,
   findSession,
   findSessionDir,
   fingerprintDirtyFiles,
@@ -64,7 +64,6 @@ import {
   pruneConversations,
   pruneRuns,
   readSessionLocks,
-  readSessionThinkingEffort,
   readStatus,
   readWireTurns,
   reconcileRuns,
@@ -397,11 +396,32 @@ function selectModelEffort(requestedEffort, fallbackEffort, model, warnings) {
   return effort;
 }
 
+// bind 和 run 必须对同一条历史会话给出一致的选择，禁止静默另开会话。
+async function chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId, warnings }) {
+  if (!effort) return { mode: "default", effort: null };
+  const caps = await detectEffortSupport(capabilities, [model]);
+  const sessionDir = sessionId ? findSessionDir(sessionId) : null;
+  const plan = planEffort({ config, model, caps, effort, sessionId, sessionDir });
+  if (plan.reason) {
+    if (requestedEffort) {
+      const hint = plan.sessionConflict
+        ? "请选择沿用原档位（--effort default），或新开会话使用所选档位。"
+        : "请用 --effort default 沿用原设置。";
+      return { error: blocked("EFFORT_ISOLATION_UNSUPPORTED", plan.reason, hint, { sessionConflict: !!plan.sessionConflict }) };
+    }
+    warnings.push(`${plan.reason}，已忽略继承的档位并沿用原设置`);
+    return { mode: "default", effort: null };
+  }
+  if (plan.warning) warnings.push(plan.warning);
+  return { mode: plan.mode, effort, flag: caps.effortFlag };
+}
+
 async function cmdRun(options, positionals) {
   const workspace = resolveWorkspace(options, positionals);
   if (!requireDirectory(workspace)) {
     return blocked("WORKSPACE_NOT_FOUND", `工作区目录不存在：${workspace || "(空)"}`, "请把项目目录作为 run 的第一个参数（目录需已存在）。");
   }
+  reapTaskHomes();
   reconcileRuns();
   const loadedConfig = loadKimiConfig();
   if (!loadedConfig.config) return loadedConfig.fail();
@@ -515,13 +535,9 @@ async function cmdRun(options, positionals) {
     }
   }
 
-  if (effort) {
-    const sessionDir = resumedSession ? findSessionDir(sessionId) : null;
-    const reason = effortIsolationReason({ config, model, version: capabilities.kimiVersion, sessionDir });
-    if (reason && requestedEffort) return blocked("EFFORT_ISOLATION_UNSUPPORTED", reason, "请用 --effort default 沿用模型或会话原档位；不会修改共享配置。");
-    if (reason) { warnings.push(`${reason}，已忽略继承的档位并沿用原设置`); effort = null; }
-    else if (resumedSession && !readSessionThinkingEffort(sessionDir)) warnings.push("无法从历史会话确认思考状态；若会话保存为 off，本次任务档位可能不生效。");
-  }
+  const plan = await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId: resumedSession ? sessionId : "", warnings });
+  if (plan.error) return plan.error;
+  effort = plan.effort;
 
   // 5) 同工作区并发拦截
   if (options["allow-concurrent"]) {
@@ -541,6 +557,20 @@ async function cmdRun(options, positionals) {
   // 6) Git 基线
   const baseline = gitSnapshot(workspace);
   const fingerprint = fingerprintDirtyFiles(workspace, baseline.status);
+
+  let taskHome = null;
+  if (plan.mode === "config") {
+    try { taskHome = createTaskHome(config, model, effort); }
+    catch { return blocked("EFFORT_CONFIG_FAILED", "无法创建本次任务的独立思考配置", "请检查 Kimi 配置及目录权限，或用 --effort default 沿用原设置。"); }
+  }
+  let child;
+  const cleanup = () => {
+    if (!taskHome || (child?.pid && child.exitCode === null && child.signalCode === null)) return;
+    const retired = taskHome;
+    taskHome = null;
+    if (!retired.cleanup()) warnings.push("临时配置目录未能移入废纸篓，将在下次操作时重试。");
+  };
+  if (taskHome) process.once("exit", cleanup);
 
   // 7) 登记任务；在锁内再核对一次，避免两个派活同时通过第 5 步
   pruneLogFiles();
@@ -575,6 +605,7 @@ async function cmdRun(options, positionals) {
         permissionNote: capabilities.note,
         effort,
         effortSynced: false,
+        effortMode: plan.mode,
         cliVersion: capabilities.kimiVersion || null,
         sessionId: resumedSession ? sessionId : null,
         resumedSession,
@@ -627,14 +658,15 @@ async function cmdRun(options, positionals) {
   // 原生环境变量仅影响子进程；普通任务也不能继承父进程的意外档位。
   const childEnv = { ...process.env };
   delete childEnv.KIMI_MODEL_THINKING_EFFORT;
-  if (effort) childEnv.KIMI_MODEL_THINKING_EFFORT = effort;
+  if (plan.mode === "env") childEnv.KIMI_MODEL_THINKING_EFFORT = effort;
+  if (taskHome) childEnv.KIMI_CODE_HOME = taskHome.dir;
   const args = [];
+  if (plan.mode === "flag") args.push(plan.flag, effort);
   if (resumedSession && sessionId) args.push("-S", sessionId);
   args.push("-m", model.alias, ...permissionArgs, "-p", prompt, "--output-format", "stream-json");
   fs.mkdirSync(paths().logsDir, { recursive: true });
   const outFd = fs.openSync(logFile, "a", 0o600);
   const errFd = fs.openSync(stderrFile, "a", 0o600);
-  let child;
   let startBlocked;
   try {
     // 锁内确认授权并启动，避免重新绑定、解除绑定或并发派活复用一次性授权。
@@ -648,6 +680,10 @@ async function cmdRun(options, positionals) {
         return;
       }
       child = spawn(kimiBin(), args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: childEnv });
+      if (taskHome && child.pid) {
+        try { taskHome.mark(child.pid); }
+        catch { warnings.push("无法更新独立配置的进程记录，任务结束时将尝试清理。"); }
+      }
       // 匹配的确认只用一次；成功启动并改变绑定目标时，旧确认也不能留给后续任务。
       const changesApprovalTarget = saved?.forceResumeApproval && saved.revision === bindingRevision &&
         (!resumedSession || !sameDir(saved.workspace, workspace) || saved.model !== model.alias || saved.sessionId !== sessionId);
@@ -804,6 +840,7 @@ async function cmdRun(options, positionals) {
     child.once("error", () => settle({ code: -1, signal: null }));
     child.once("close", (code, signal) => settle({ code, signal }));
   });
+  cleanup();
   if (timeoutTimer) clearTimeout(timeoutTimer);
   clearInterval(pumpTimer);
   for (const signal of supervisorSignals) process.removeListener(signal, onSupervisorSignal);
@@ -893,6 +930,7 @@ async function cmdRun(options, positionals) {
 // ---------------------------------------------------------------------------
 
 function cmdStatus(options, positionals) {
+  reapTaskHomes();
   const reconciled = reconcileRuns();
   const status = readStatus();
   const workspace = resolveWorkspace(options, positionals, false);
@@ -929,6 +967,7 @@ function cmdStop(options, positionals) {
   if (options.all && (positionals.length || options.workspace || options["conv-id"] || options["run-id"])) return usageError("--all 不能与其他停止范围同时使用");
   if (positionals.length && options.workspace) return usageError("只能指定一个工作区");
   if (!options.all && !positionals.length && !options.workspace && !options["conv-id"] && !options["run-id"]) return usageError("stop 需要工作区、--conv-id、--run-id 或明确的 --all");
+  reapTaskHomes();
   const reconciled = reconcileRuns();
   const workspace = resolveWorkspace(options, positionals, false);
   const convId = normalizeConvId(options["conv-id"]);
@@ -1023,7 +1062,7 @@ function cmdStop(options, positionals) {
 // bind
 // ---------------------------------------------------------------------------
 
-function cmdBind(options, positionals) {
+async function cmdBind(options, positionals) {
   const convId = normalizeConvId(options["conv-id"]);
   if (!convId) return usageError("bind 需要 --conv-id <对话ID>（取自系统提供的 Conversation ID，形如 conv-xxxxxxxx-xxxx-…）");
   const current = getConversation(readStatus(), convId);
@@ -1100,13 +1139,9 @@ function cmdBind(options, positionals) {
 
   const warnings = [];
   const capabilities = getCliCapabilities({ save: true });
-  if (effort) {
-    const sessionDir = sessionId ? findSessionDir(sessionId) : null;
-    const reason = effortIsolationReason({ config, model, version: capabilities.kimiVersion, sessionDir });
-    if (reason && requestedEffort) return blocked("EFFORT_ISOLATION_UNSUPPORTED", reason, "请用 --effort default 沿用模型或会话原档位；不会修改共享配置。");
-    if (reason) { effortWarnings.push(`${reason}，已忽略继承的档位并沿用原设置`); effort = null; }
-    else if (sessionId && !readSessionThinkingEffort(sessionDir)) effortWarnings.push("无法从历史会话确认思考状态；若会话保存为 off，本次任务档位可能不生效。");
-  }
+  const plan = await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId, warnings: effortWarnings });
+  if (plan.error) return plan.error;
+  effort = plan.effort;
   if (!options.permission && permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
     permissionMode = "auto";
     warnings.push("当前 CLI 不支持 --yolo，旧的项目记忆已改为 auto（全自动，不拦截高危动作）。");
@@ -1139,12 +1174,13 @@ function cmdBind(options, positionals) {
       convId,
       binding,
       effort,
+      effortMode: plan.mode,
       effortInfo: {
         requested: requestedEffort || null,
         effective: effort,
         supportEfforts: model.supportEfforts,
         defaultEffort: model.defaultEffort,
-        // 绑定只写记录；实际派活使用任务专属环境变量
+        // 绑定只写记录；派活时才创建独立配置或传递原生参数
         configSynced: false,
       },
       model: {
@@ -1240,7 +1276,7 @@ async function main(argv) {
       case "stop":
         return cmdStop(options, positionals);
       case "bind":
-        return cmdBind(options, positionals);
+        return await cmdBind(options, positionals);
       case "show-session":
         return cmdShowSession(options, positionals);
       default:

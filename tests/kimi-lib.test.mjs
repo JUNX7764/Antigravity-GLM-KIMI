@@ -73,7 +73,7 @@ test('档位能力检查区分版本、线路及配置', () => {
   const model = { providerType: 'kimi', supportEfforts: ['low', 'high'] };
   assert.equal(lib.effortIsolationReason({ config, model, version: '2.9.0' }), null);
   assert.ok(lib.effortIsolationReason({ config, model, version: '2.8.9' }));
-  assert.ok(lib.effortIsolationReason({ config, model: { providerType: 'openai' }, version: '2.9.0' }));
+  assert.equal(lib.effortIsolationReason({ config, model: { providerType: 'openai' }, version: '2.9.0' }), null);
   assert.ok(lib.effortIsolationReason({ config: { thinking: { enabled: false } }, model, version: '2.9.0' }));
   assert.equal(lib.setConfigThinkingEffort, undefined);
   assert.equal(lib.applyThinkingEffort, undefined);
@@ -368,4 +368,23 @@ test('流式事件带空 tool_calls 时保留最终回复', () => {
   lib.applyStreamEvent(progress, { role: 'assistant', content: '最终回复', tool_calls: [] });
   assert.equal(progress.finalMessage, '最终回复');
   assert.equal(progress.toolCalls, 0);
+});
+
+test('任务副本只改思考档位及指定模型默认值，兼容常用 TOML 写法', () => {
+  const name = 'kimi-code/k3';
+  const template = CONFIG.slice(CONFIG.indexOf('[providers')) + '\ndefault_effort = "high"\n';
+  const example = 'memo = """\n[thinking]\neffort = "high"\n"""\n';
+  for (const value of ['', '[thinking]\nenabled = true', '[thinking] # keep\neffort = "high" # keep',
+      'thinking = { enabled = true }', 'thinking = {effort = "high"}', 'thinking = {}', 'thinking.enabled = true', 'thinking.effort = "high"']) {
+    const input = example + value + '\n' + template;
+    const result = lib.taskConfigText(input, name, 'low');
+    assert.ok(result.includes(example), value);
+    const doc = lib.parseToml(result);
+    assert.equal(doc.thinking.effort, 'low', value);
+    assert.equal(doc.models[name].default_effort, 'low');
+    assert.equal(doc.models['MiniMax/MiniMax-M4'].default_effort, 'high');
+    if (value.includes('# keep')) assert.ok(result.includes('effort = "low" # keep'));
+  }
+  assert.throws(() => lib.taskConfigText(CONFIG, name, 'bogus'));
+  assert.throws(() => lib.taskConfigText(CONFIG.replace('enabled = true', 'enabled = false'), name, 'low'));
 });

@@ -31,7 +31,7 @@ node skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-x
 ```
 
 - `bind` 返回的 `warnings` 会说明旧权限记忆的迁移，或显式绑定的 yolo 与当前 CLI 不兼容。
-- **思考档位（可选）**：模型在 `config.toml` 里声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low` / `high` / `max`）把档位写进对话绑定与项目记忆；`bind` 返回的 `effort` 字段是最终生效值（模型不支持或取值非法时为 `null` 并在 `warnings` 说明）。派活时通过子进程环境变量 `KIMI_MODEL_THINKING_EFFORT` 仅对本次任务生效，不改全局 `config.toml`；仅 Kimi CLI 2.9.0 及以上、`type=kimi` 且已启用思考的配置支持任务级覆盖。旧记忆中的档位无法隔离时会忽略并提示，显式请求有效档位但无法隔离时返回 `EFFORT_ISOLATION_UNSUPPORTED`。可用 `--effort default` 沿用模型或会话默认，并清除记住的档位。
+- **思考档位（可选）**。模型声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low`、`high`、`xhigh`）。以 `bind` 返回的 `effort` 和 `warnings` 为准。插件会在 CLI 更新后重新检测，按能力选择原生参数、子进程环境变量或新会话的独立配置。全局 `config.toml` 保持原样。仅在用户明确选择新开会话时，才可为换档使用 `run --new-session --effort <值>`。
 - 查看可用模型：`node skills/kimi/scripts/kimi-lib.mjs models`（动态读取 `~/.kimi-code/config.toml`，标注云端/本地与上下文大小）。
 
 ---
@@ -96,7 +96,8 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 | `KIMI_CONFIG_INVALID` | `config.toml` 缺失或有语法错误 | 缺失：先安装并登录 Kimi Code CLI；语法错误：按 `message` 里的行列位置修正，或运行 `kimi doctor config`。 |
 | `PERMISSION_UNSUPPORTED` | 当前 Kimi CLI 的 `-p` 非交互模式不支持 `--yolo` | **先向用户说明并征得同意**（auto 表示 Kimi 全自动执行、不拦截高危动作）。同意后执行 `bind --conv-id … --permission auto` 让该项目记住，再重新派活（或本次加 `--allow-auto` 仅本次生效）；不同意则由 Antigravity 自己完成。 |
 | `CONCURRENT_KIMI` | 同一工作区已有 Kimi 进程在运行 | 告知用户占用的进程（`details.conflicts`），请其等待结束或用 `stop` 中断；除非用户明确要求并行，不要加 `--allow-concurrent`。 |
-| `EFFORT_ISOLATION_UNSUPPORTED` | 当前环境无法单独应用所选思考档位 | 说明原因。可切换到支持的模型，或用 `--effort default` 沿用原设置。 |
+| `EFFORT_ISOLATION_UNSUPPORTED` | 当前环境或历史会话无法单独应用所选档位 | 说明原因。历史会话固定档位时，让用户选择用 `--effort default` 续聊，或新开会话使用所选档位。 |
+| `EFFORT_CONFIG_FAILED` | 无法创建任务独立配置 | 检查模型声明和 Kimi 目录权限。不要改写全局配置或自行改档。 |
 | `RESUME_APPROVAL_CHANGED` | 启动前续聊确认已变更或已被使用 | 刷新控制台核对绑定，切勿自动追加 `--force-resume` 重试。 |
 | `SESSION_NOT_FOUND` / `SESSION_WORKDIR_MISMATCH` | 会话不存在，或不属于目标工作区 | 核对会话 ID 和绑定目录。确认新开会话时，派活加 `--new-session`。 |
 | `PROMPT_TOO_LONG` | 指令超过 512KB | 把长内容写入工作区文件，在指令中引用。 |
@@ -121,7 +122,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 - **并发拦截**：派活前检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中即拒绝，避免两个 Agent 互相覆盖改动。
 - **Git 基线**：派活前记录 `git status --short`，结束后对比得出本次改动的文件清单；本来就有未提交改动的文件若被再次修改，也能识别出来。
 - **项目记忆**：按工作区自动记住上次使用的模型、权限档位与思考档位（代码仓库用云端编码模型、写作目录用本地模型互不干扰）。
-- **思考档位**：只在模型声明了 `support_efforts` 时生效；派活时通过 `KIMI_MODEL_THINKING_EFFORT` 仅传给该次子进程，全局 `config.toml` 不会改写；仅 Kimi CLI 2.9.0 及以上、`type=kimi` 且思考启用时支持任务级覆盖。旧记忆中的档位无法隔离时会忽略并提示；显式请求有效档位但无法隔离时返回 `EFFORT_ISOLATION_UNSUPPORTED`。显式使用 `--effort default` 可沿用模型或会话默认。历史会话缺少思考状态记录时会提示无法确认。
+- **思考档位**。模型需声明档位并已开启思考。没有原生档位参数时需要 Kimi CLI 2.9.0 及以上。CLI 2.10.0 的 OpenAI 兼容线路在新会话中使用独立配置，续聊沿用已保存的值。旧记忆无法应用时会忽略并提示。显式使用 `--effort default` 可清除记住的档位并沿用原设置。
 
 ## 环境体检
 

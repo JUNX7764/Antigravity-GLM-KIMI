@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
+import { detectEffortSupport, effortMode, reapTaskHomes } from '../../skills/kimi/scripts/effort.mjs';
 import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
 import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
 
@@ -52,17 +53,20 @@ function capabilities(status) {
   if (!capabilityCache || capabilityCache.binSignature !== signature) capabilityCache = lib.getCliCapabilities({ status, timeoutMs: 5000 });
   return capabilityCache;
 }
-function options() {
+async function options() {
   const c = config();
-  const version = capabilities(lib.readStatus()).kimiVersion;
-  const models = c.models.map((model) => ({ ...model, effortUnavailableReason: lib.effortIsolationReason({ config: c, model, version }) }));
+  const caps = await detectEffortSupport(capabilities(lib.readStatus()), c.models);
+  const models = c.models.map(model => ({
+    ...model, effortMode: effortMode(model, caps), resumeEffortMode: effortMode(model, caps, true),
+    effortUnavailableReason: lib.effortIsolationReason({ config: c, version: caps.kimiVersion, effortFlag: caps.effortFlag }),
+  }));
   const groups = Object.values(models.reduce((out, model) => {
     (out[model.provider] ||= { provider: model.provider, models: [] }).models.push(model);
     return out;
   }, {}));
   const doctorPath = path.resolve(here, '../../scripts/doctor.sh');
   const doctorCommand = `bash '${doctorPath.replace(/'/g, "'\\''")}'`;
-  return { ok: true, doctorCommand, groups, models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
+  return { ok: true, binSignature: caps.binSignature, doctorCommand, groups, models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
 }
 // One reusable worker retains bounded metadata and a short-lived listing snapshot.
 let historyWorker, historySequence = 0;
@@ -92,12 +96,7 @@ function history(type, params) {
     catch (error) { historyPending.delete(id); reject(error); }
   });
 }
-function sessions(p) {
-  const saved = lib.readStatus().cliCapabilities;
-  const signature = lib.kimiBinSignature();
-  const known = saved?.binSignature === signature ? saved : capabilityCache?.binSignature === signature ? capabilityCache : null;
-  return history('list', { ...p, workspace: effectiveWorkspace(p), cliVersion: known?.kimiVersion || null });
-}
+function sessions(p) { return history('list', { ...p, workspace: effectiveWorkspace(p) }); }
 function requestedConvId(p) { return lib.normalizeConvId(p.convId || p.conversationId || p.conv); }
 function effectiveWorkspace(p) {
   const id = requestedConvId(p);
@@ -108,6 +107,7 @@ function reconciledStatus() {
   let state = lib.readStatus();
   if (lib.selectOrphanCandidates(state, { maxAgeMs: 0 }).length) {
     lib.reconcileRuns();
+    reapTaskHomes();
     state = lib.readStatus();
   }
   return state;
@@ -131,7 +131,7 @@ function status(p) {
 async function health() {
   let c, configError = '';
   try { c = config(); } catch (e) { configError = e.message; }
-  const check = spawnSync(lib.kimiBin(), ['doctor', 'config'], { encoding: 'utf8', timeout: 5000 });
+  const check = spawnSync(lib.kimiBin(), ['doctor', 'config'], { cwd: lib.cliMetadataDir(), encoding: 'utf8', timeout: 5000 });
   const cli = !check.error && check.status === 0;
   let local = false;
   try { const response = await fetch('http://127.0.0.1:8001/v1/models', { signal: AbortSignal.timeout(2000) }); local = response.ok; } catch {}

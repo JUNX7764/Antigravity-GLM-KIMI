@@ -298,6 +298,7 @@ class TomlParser {
     if (!this.at(isArray ? "]]" : "]")) this.fail("表头缺少右括号");
     this.pos += isArray ? 2 : 1;
     this.current = this.descend(parts, isArray);
+    if (this.current === this.root.thinking) this.thinkingHeader = this.pos;
   }
 
   parseAssignment(table) {
@@ -306,9 +307,11 @@ class TomlParser {
     if (this.eof() || this.src[this.pos] !== "=") this.fail("键名之后缺少 =");
     this.pos += 1;
     this.skipSpaces();
+    const start = this.pos;
     const value = this.parseValue();
     const owner = this.descendForAssignment(table, parts);
     const key = parts.at(-1);
+    this.onValue?.(owner, key, start, this.pos);
     owner[key] = value;
   }
 
@@ -412,8 +415,10 @@ class TomlParser {
       if (this.src[this.pos] !== "=") this.fail("内联表缺少 =");
       this.pos += 1;
       this.skipSpaces();
+      const start = this.pos;
       const value = this.parseValue();
       const owner = this.descendForAssignment(table, parts);
+      this.onValue?.(owner, parts.at(-1), start, this.pos);
       owner[parts[parts.length - 1]] = value;
       this.skipSpaces();
       if (this.src[this.pos] === ",") {
@@ -710,6 +715,43 @@ export function resolveEffort(value, model) {
   return supported.includes(effort) ? effort : null;
 }
 
+// 仅生成子进程的私有副本。按解析器定位真值，保留注释、多行字符串及其它模型的配置。
+export function taskConfigText(source, alias, effort) {
+  if (!normalizeEffort(effort) || ["off", "default"].includes(effort)) throw new Error("无效的思考档位");
+  const text = stripBom(source);
+  const parser = new TomlParser(text);
+  const spans = new Map();
+  parser.onValue = (owner, key, start, end) => {
+    if (!["effort", "thinking", "default_effort"].includes(key)) return;
+    if (!spans.has(owner)) spans.set(owner, new Map());
+    spans.get(owner).set(key, [start, end]);
+  };
+  const doc = parser.parseDocument();
+  const model = doc.models?.[alias];
+  if (!model || !toStringArray(pick(model, "support_efforts", "supportEfforts")).includes(effort)) throw new Error("模型档位已变更，请刷新后重试");
+  if (doc.thinking?.enabled === false || doc.thinking?.effort === "off") throw new Error("配置已关闭思考");
+  const edits = [];
+  const value = JSON.stringify(effort);
+  const entry = spans.get(doc.thinking)?.get("effort");
+  const inline = spans.get(doc)?.get("thinking");
+  if (entry) edits.push([...entry, value]);
+  else if (parser.thinkingHeader) {
+    const at = text.indexOf("\n", parser.thinkingHeader);
+    const pos = at === -1 ? text.length : at + 1;
+    edits.push([pos, pos, (at === -1 ? "\n" : "") + "effort = " + value + "\n"]);
+  } else if (inline && text[inline[0]] === "{") {
+    const pos = inline[0] + 1;
+    edits.push([pos, pos, " effort = " + value + (Object.keys(doc.thinking).length ? "," : " ")]);
+  } else if (!doc.thinking || isTable(doc.thinking)) edits.push([0, 0, "thinking.effort = " + value + "\n"]);
+  else throw new Error("无法生成独立思考配置");
+  const modelDefault = spans.get(model)?.get("default_effort");
+  if (modelDefault) edits.push([...modelDefault, value]);
+  let copy = text;
+  for (const [start, end, replacement] of edits.sort((a, b) => b[0] - a[0])) copy = copy.slice(0, start) + replacement + copy.slice(end);
+  if (parseToml(copy).thinking?.effort !== effort) throw new Error("独立思考配置校验失败");
+  return copy;
+}
+
 /** 只读读取 config.toml 当前的全局思考档位（文件缺失或语法错误时返回 null）。 */
 export function readConfigThinkingEffort(configPath = paths().config) {
   try {
@@ -794,7 +836,9 @@ function listSessionsViaCli({ all, cwd, includeArchived, limit, timeoutMs }) {
   if (includeArchived) args.push("--archived");
   if (limit > 0) args.push("--limit", String(limit));
   args.push("--json");
-  const res = spawnSync(kimiBin(), args, { encoding: "utf8", timeout: timeoutMs, cwd: cwd || undefined, maxBuffer: 64 * 1024 * 1024 });
+  // Bun 会把命令行改写成 kimi-code。全局历史读取若继承项目 cwd，派活会误判同目录已有任务。
+  const workingDir = cwd || (all ? cliMetadataDir() : undefined);
+  const res = spawnSync(kimiBin(), args, { encoding: "utf8", timeout: timeoutMs, cwd: workingDir, maxBuffer: 64 * 1024 * 1024 });
   if (res.error) throw res.error;
   if (res.status !== 0) throw new Error(`kimi session list 退出码 ${res.status}：${truncate(res.stderr, 200)}`);
   const out = (res.stdout || "").trim();
@@ -1002,10 +1046,9 @@ export function readSessionThinkingEffort(sessionDir) {
 }
 
 /** 返回无法可靠采用任务级档位的原因；null 表示当前配置可使用进程级覆盖。 */
-export function effortIsolationReason({ config, model, version, sessionDir } = {}) {
+export function effortIsolationReason({ config, version, sessionDir, effortFlag } = {}) {
   const match = str(version).trim().match(/^(\d+)\.(\d+)\.(\d+)(?:\s|$)/);
-  if (!match || !(Number(match[1]) > 2 || (Number(match[1]) === 2 && Number(match[2]) >= 9))) return "当前 CLI 版本未验证支持任务级档位";
-  if (model?.providerType !== "kimi") return "当前模型线路不支持任务级档位覆盖";
+  if (!effortFlag && (!match || !(Number(match[1]) > 2 || (Number(match[1]) === 2 && Number(match[2]) >= 9)))) return "当前 CLI 版本未验证支持任务级档位";
   if (config?.thinking?.enabled === false || str(config?.thinkingEffort).trim().toLowerCase() === "off") return "配置已关闭思考";
   if (sessionDir && readSessionThinkingEffort(sessionDir) === "off") return "历史会话的思考状态为 off";
   return null;
@@ -1955,6 +1998,11 @@ export function detectWorkspaceConflicts(workspace, opts = {}) {
 
 export const PROBE_MODEL = "__kimi_collaborator_probe__";
 
+export function cliMetadataDir() {
+  const home = kimiHome();
+  return fs.existsSync(home) ? home : os.homedir();
+}
+
 /**
  * 实测 `-p` 非交互模式是否接受 --yolo / --auto。
  * CLI 2.9.0 在参数校验阶段就以 "Cannot combine --prompt with --yolo." 退出（退出码 1，不会创建会话）；
@@ -1962,9 +2010,21 @@ export const PROBE_MODEL = "__kimi_collaborator_probe__";
  */
 export function probeCliCapabilities(opts = {}) {
   const bin = kimiBin();
-  const version = str(spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 10000 }).stdout).trim();
+  const cwd = cliMetadataDir();
+  const version = str(spawnSync(bin, ["--version"], { cwd, encoding: "utf8", timeout: 10000 }).stdout).trim();
+  const help = str(spawnSync(bin, ["--help"], { cwd, encoding: "utf8", timeout: opts.timeoutMs ?? 5000 }).stdout);
+  let effortFlag = null;
+  for (const flag of ["--thinking-effort", "--reasoning-effort", "--effort"]) {
+    if (!new RegExp("(?:^|\\s)" + flag + "\\s+[<\\[]", "m").test(help)) continue;
+    const trial = spawnSync(bin, ["-p", "capability probe", "-m", PROBE_MODEL, flag, "high", "--output-format", "stream-json"], {
+      cwd, encoding: "utf8", timeout: opts.timeoutMs ?? 5000,
+    });
+    // 只有实际通过非交互参数校验、进入模型解析才采用该选项。
+    if (!trial.error && trial.status !== 0 && str(trial.stderr).includes(PROBE_MODEL) &&
+        !/unknown option|unrecognized|cannot combine|invalid argument/i.test(trial.stderr)) { effortFlag = flag; break; }
+  }
   const res = spawnSync(bin, ["-p", "kimi-collaborator capability probe", "--yolo", "-m", PROBE_MODEL, "--output-format", "stream-json"], {
-    cwd: paths().home,
+    cwd,
     encoding: "utf8",
     timeout: opts.timeoutMs ?? 20000,
   });
@@ -1981,7 +2041,8 @@ export function probeCliCapabilities(opts = {}) {
   } else {
     note = "探测结果不明确，按不支持处理";
   }
-  return { kimiVersion: version || null, kimiBin: bin, promptAcceptsPermissionFlags, note, probedAt: Date.now() };
+  const canProbeEffort = help.includes("--output-format") && help.includes("--prompt");
+  return { kimiVersion: version || null, kimiBin: bin, effortFlag, canProbeEffort, promptAcceptsPermissionFlags, note, probedAt: Date.now() };
 }
 
 /** kimi 可执行文件的“路径 + 大小 + 修改时间”签名：CLI 升级后签名变化，能力缓存自动失效。 */
@@ -1989,7 +2050,7 @@ export function kimiBinSignature() {
   const bin = kimiBin();
   try {
     const stat = fs.statSync(bin);
-    return `${bin}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+    return `${bin}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
     return bin;
   }

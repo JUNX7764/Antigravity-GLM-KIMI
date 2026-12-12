@@ -128,7 +128,11 @@
           <div>
             <span class="field-label">思考档位</span>
             <div id="effort" class="segment" role="radiogroup" aria-label="思考档位"></div>
-            <p id="effortHint" class="hint"></p>
+            <p id="effortHint" class="hint" aria-live="polite"></p>
+            <div id="effortChoices" class="effort-choices" hidden>
+              <button id="keepEffort" class="btn btn-quiet" type="button">沿用原档位</button>
+              <button id="newEffortSession" class="btn" type="button">新开会话</button>
+            </div>
           </div>
         </div>
       </section>

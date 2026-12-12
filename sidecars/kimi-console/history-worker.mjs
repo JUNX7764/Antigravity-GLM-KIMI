@@ -9,20 +9,19 @@ import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
 
 const metadata = new Map();
 const MAX_METADATA = 512;
-let snapshot = null, workerCapabilities = null;
+let snapshot = null;
 function signature(file) {
   try { const s = fs.statSync(file, { bigint: true }); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; } catch { return '-'; }
 }
-function cachedMetadata(session, config, configSig, needModel = true, version = null) {
+function cachedMetadata(session, config, configSig, needModel = true) {
   const dir = session.sessionDir || lib.findSessionDir(session.id);
   const wire = dir && path.join(dir, 'agents', 'main', 'wire.jsonl');
-  const key = `${dir || ''}\0${signature(wire)}\0${configSig}\0${version || ''}\0${!!session.title}\0${!!session.lastPrompt}`;
+  const key = `${dir || ''}\0${signature(wire)}\0${configSig}\0${!!session.title}\0${!!session.lastPrompt}`;
   const hit = metadata.get(session.id);
   const value = hit?.key === key ? hit.value : { summary: !session.title && !session.lastPrompt ? lib.readFirstUserPrompt(dir) : '' };
   if (needModel && !Object.hasOwn(value, 'lastModel')) {
     value.lastModel = lib.resolveSessionModel(dir, config);
-    const eligible = config.models.find((model) => model.supportEfforts?.length && !lib.effortIsolationReason({ config, model, version }));
-    value.effortSessionReason = eligible ? lib.effortIsolationReason({ config, model: eligible, version, sessionDir: dir }) : null;
+    value.sessionEffort = lib.readSessionThinkingEffort(dir);
   }
   metadata.delete(session.id); metadata.set(session.id, { key, value });
   while (metadata.size > MAX_METADATA) metadata.delete(metadata.keys().next().value);
@@ -33,9 +32,6 @@ function list(p) {
   const dir = lib.normalizeWorkspace(p.workspace || process.cwd());
   if (!exists(dir)) throw new Error('工作区目录不存在');
   const config = lib.parseKimiConfig(), configSig = signature(config.configPath);
-  const binSig = lib.kimiBinSignature();
-  if (!p.cliVersion && workerCapabilities?.binSignature !== binSig) workerCapabilities = lib.getCliCapabilities({ timeoutMs: 5000 });
-  p = { ...p, cliVersion: p.cliVersion || workerCapabilities?.kimiVersion || null };
   const paths = lib.paths();
   const listSig = `${signature(paths.sessionIndex)}:${signature(paths.sessionsDir)}`;
   // A bounded snapshot lets subsequent pages reuse the same CLI listing. The index
@@ -53,7 +49,7 @@ function list(p) {
   if (query) items = items.filter((s) => {
     const w = s.workDir || s.projectWorkDir;
     if ([s.title, s.lastPrompt, s.id, w].some((x) => String(x || '').toLowerCase().includes(query))) return true;
-    return !s.title && !s.lastPrompt && cachedMetadata(s, config, configSig, false, p.cliVersion).summary.toLowerCase().includes(query);
+    return !s.title && !s.lastPrompt && cachedMetadata(s, config, configSig, false).summary.toLowerCase().includes(query);
   });
   items.sort((a, b) => Number(lib.sameDir(b.workDir || b.projectWorkDir || '', dir)) - Number(lib.sameDir(a.workDir || a.projectWorkDir || '', dir)) || (b.updatedAt || 0) - (a.updatedAt || 0));
   const total = items.length;
@@ -65,8 +61,8 @@ function list(p) {
   if (included && !page.some((s) => s.id === included.id)) page.unshift(included);
   const sessions = page.map((s) => {
     const w = s.workDir || s.projectWorkDir;
-    const { summary, lastModel, effortSessionReason } = cachedMetadata(s, config, configSig, true, p.cliVersion);
-    return { ...s, ...(summary ? { lastPrompt: summary, summaryFromWire: true } : {}), isCurrentProject: !!w && lib.sameDir(w, dir), workDirExists: exists(w), lastModel, effortSessionReason };
+    const { summary, lastModel, sessionEffort } = cachedMetadata(s, config, configSig, true);
+    return { ...s, ...(summary ? { lastPrompt: summary, summaryFromWire: true } : {}), isCurrentProject: !!w && lib.sameDir(w, dir), workDirExists: exists(w), lastModel, sessionEffort };
   });
   return { ok: true, sessions, source: snapshot.source, ...(paged ? { total, offset, hasMore: offset + limit < total } : {}) };
 }

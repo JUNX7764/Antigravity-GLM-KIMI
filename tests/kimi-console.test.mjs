@@ -44,7 +44,7 @@ before(async () => {
   }
   const fixture = path.join(temp, 'sessions.json'); fs.writeFileSync(fixture, JSON.stringify(sessions));
   const fake = path.join(temp, 'fake-kimi');
-  fs.writeFileSync(fake, `#!/usr/bin/env node\nconst fs = require('fs');\nif (process.argv[2] === 'session' && process.argv[3] === 'list') { const slow = process.env.FAKE_SESSIONS + '.slow'; if (fs.existsSync(slow)) { fs.writeFileSync(slow + '.started', '1'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1800); } console.log(fs.readFileSync(process.env.FAKE_SESSIONS, 'utf8')); }\nelse if (process.argv.includes('--version')) console.log('2.9.0');\nelse if (process.argv.includes('--help')) console.log('--yolo --auto');\nelse if (process.argv[2] === 'doctor') console.log('OK');\nelse process.exit(1);\n`, { mode: 0o755 });
+  fs.writeFileSync(fake, `#!/usr/bin/env node\nconst fs = require('fs');\nif (process.argv[2] === 'session' && process.argv[3] === 'list') { const slow = process.env.FAKE_SESSIONS + '.slow'; if (fs.existsSync(slow)) { fs.writeFileSync(slow + '.started', process.cwd()); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1800); } console.log(fs.readFileSync(process.env.FAKE_SESSIONS, 'utf8')); }\nelse if (process.argv.includes('--version')) console.log('2.9.0');\nelse if (process.argv.includes('--help')) console.log('--yolo --auto');\nelse if (process.argv[2] === 'doctor') console.log('OK');\nelse process.exit(1);\n`, { mode: 0o755 });
   env = { ...process.env, KIMI_CODE_HOME: home, KIMI_COLLABORATOR_STATE_HOME: state, KIMI_BIN: fake, FAKE_SESSIONS: fixture, KIMI_CONSOLE_STANDALONE: '1', KIMI_UPDATE_CHECK: '0', GIT_CEILING_DIRECTORIES: temp };
   const socket = net.createServer(); await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
   const port = socket.address().port; await new Promise((resolve) => socket.close(resolve));
@@ -1121,7 +1121,7 @@ test('缓慢历史读取不会阻塞状态与停止请求', async () => {
   try {
     const loading = api('/api/sessions?' + new URLSearchParams({ workspace: current, all: '1', limit: '10' }));
     for (let i = 0; i < 100 && !fs.existsSync(slow + '.started'); i++) await wait(10);
-    assert.ok(fs.existsSync(slow + '.started'), '慢历史进程已开始');
+    assert.equal(fs.realpathSync(fs.readFileSync(slow + '.started', 'utf8')), fs.realpathSync(home), '全局历史读取不能占用派活工作区');
     const start = Date.now();
     const status = await api(statusQuery('conv-slow-isolated'));
     const stopped = await api('/api/stop', { workspace: current, convId: 'conv-slow-isolated' });
@@ -1268,13 +1268,17 @@ test('无效思考档位不误报且不随表单提交，拒绝会话不限制�
   const posts = [];
   await page.route('**/api/options', async (route) => {
     const response = await route.fetch(); const data = await response.json();
-    data.models.find((item) => item.alias === effortModel).effortUnavailableReason = '当前模型线路不支持任务级档位覆盖';
+    data.models.find((item) => item.alias === effortModel).effortUnavailableReason = '配置已关闭思考';
     return route.fulfill({ response, json: data });
   });
   writeState((s) => { s.conversations['conv-ui-effort-reason'] = { convId: 'conv-ui-effort-reason', workspace: current, model: effortModel, effort: 'high', sessionId: '' }; });
   await page.route('**/api/bind', (route) => { posts.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true, message: 'done' } }); });
   await page.goto(base);
-  await page.waitForFunction(() => document.getElementById('effortHint').textContent.includes('线路不支持'));
+  await page.waitForFunction(() => document.getElementById('effortHint').textContent.includes('配置已关闭思考'));
+  await page.locator('#effort label').filter({ hasText: 'low' }).click();
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.match(await page.textContent('#effortHint'), /沿用原档位/);
+  await page.locator('#effort label').filter({ hasText: '沿用原档位' }).click();
   assert.doesNotMatch(await page.textContent('#contextConfig'), /思考 high/);
   assert.match(await page.textContent('#contextConfig'), /沿用原档位/);
   await page.click('#apply');
@@ -1296,7 +1300,7 @@ test('无效思考档位不误报且不随表单提交，拒绝会话不限制�
   assert.equal(await second.isChecked('[data-session-id=""] input'), true);
   assert.equal(await second.isEnabled('#effort input[value="high"]'), true);
   await second.check('#force');
-  assert.equal(await second.isDisabled('#effort input'), true);
+  assert.equal(await second.isEnabled('#effort input[value="high"]'), true);
   assert.match(await second.textContent('#effortHint'), /历史会话的思考状态为 off/);
   await second.uncheck('#force');
   assert.equal(await second.locator('#effort input:checked').inputValue(), 'xhigh');
@@ -1344,4 +1348,117 @@ test('320px 窄屏六档按钮可完整显示', browserOnly, async (t) => {
     return { text: text.textContent, fits: b.left >= a.left - 1 && b.right <= a.right + 1 };
   }));
   assert.ok(fit.every((item) => item.fits), JSON.stringify(fit));
+});
+
+test('本地模型可选全部声明档位，换档时可明确沿用旧会话或新开，原会话不丢失', browserOnly, async (t) => {
+  const originalConfig = fs.readFileSync(configPath, 'utf8');
+  const wire = path.join(home, 'sessions/fixtures/current/agents/main/wire.jsonl');
+  const originalWire = fs.readFileSync(wire, 'utf8');
+  const alias = 'Splash/local-qwen4u';
+  const qwen = `
+[providers.Splash]
+type = "openai"
+base_url = "http://127.0.0.1:8001/v1"
+[models."Splash/local-qwen4u"]
+provider = "Splash"
+model = "local/qwen4u"
+display_name = "Qwen4-35B Uncensored"
+support_efforts = ["low", "high", "xhigh"]
+default_effort = "high"
+`;
+  fs.writeFileSync(configPath, originalConfig + qwen);
+  fs.appendFileSync(wire, '\n' + JSON.stringify({ type: 'profile.bind', modelAlias: alias, thinkingEffort: 'high' }) + '\n');
+  t.after(() => {
+    fs.writeFileSync(configPath, originalConfig);
+    fs.writeFileSync(wire, originalWire);
+  });
+  writeState((s) => {
+    s.conversations['conv-local-mode'] = {
+      convId: 'conv-local-mode',
+      workspace: current,
+      model: alias,
+      sessionId: 'current',
+      effort: 'high',
+    };
+  });
+  const page = await consolePage(t, 'local-mode');
+  await page.setViewportSize({ width: 320, height: 790 });
+  const posts = [];
+  page.on('request', (req) => {
+    if (req.url().endsWith('/api/bind')) posts.push(req.postDataJSON());
+  });
+  await page.goto(base);
+  await page.waitForSelector('[data-session-id="current"]');
+  assert.deepEqual(await page.locator('#effort label').allTextContents(), ['沿用原档位', 'low', 'high', 'xhigh']);
+  assert.equal(await page.isEnabled('#apply'), true);
+  await page.locator('#effort label').filter({ hasText: 'xhigh' }).click();
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.match(await page.textContent('#effortHint'), /high.*xhigh.*新开/);
+  assert.equal(await page.isChecked('[data-session-id="current"] input'), true);
+  assert.equal(posts.length, 0);
+  await page.click('#keepEffort');
+  assert.equal(await page.isChecked('#effort input[value="default"]'), true);
+  assert.equal(await page.isEnabled('#apply'), true);
+  await page.click('#apply');
+  await page.waitForFunction(() => document.getElementById('notice').dataset.tone === 'success');
+  assert.equal(posts[0].sessionId, 'current');
+  assert.equal(posts[0].effort, 'default');
+  await page.locator('#effort label').filter({ hasText: 'xhigh' }).click();
+  await page.click('#newEffortSession');
+  assert.equal(await page.isChecked('[data-session-id=""] input'), true);
+  assert.equal(await page.isChecked('#effort input[value="xhigh"]'), true);
+  assert.equal(posts.length, 1, '选择新会话不应直接提交');
+  await page.click('#apply');
+  await page.waitForFunction(() => document.getElementById('notice').dataset.tone === 'success');
+  assert.equal(posts[1].sessionId, '');
+  assert.equal(posts[1].effort, 'xhigh');
+  const status = (await api(statusQuery('conv-local-mode'))).data;
+  assert.equal(status.binding.effort, 'xhigh');
+  assert.equal(status.binding.sessionId, null);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig + qwen);
+  assert.ok(fs.readFileSync(wire, 'utf8').includes('profile.bind'));
+});
+
+test('CLI 原地升级后重新获取档位能力，保留尚未应用的模型和档位', browserOnly, async (t) => {
+  const page = await consolePage(t, 'effort-upgrade');
+  const alias = effortModel;
+  let checks = 0,
+    upgraded = false;
+  await page.route('**/api/options', async (route) => {
+    const response = await route.fetch(),
+      data = await response.json();
+    checks++;
+    data.binSignature = upgraded ? 'after' : 'before';
+    data.models.find((m) => m.alias === alias).resumeEffortMode = upgraded ? 'flag' : 'config';
+    await route.fulfill({ response, json: data });
+  });
+  await page.route('**/api/status?**', async (route) => {
+    const response = await route.fetch(),
+      data = await response.json();
+    data.cliCapabilities.binSignature = upgraded ? 'after' : 'before';
+    await route.fulfill({ response, json: data });
+  });
+  await page.route('**/api/sessions?**', async (route) => {
+    const response = await route.fetch(),
+      data = await response.json();
+    for (const item of data.sessions)
+      if (item.id === 'current') {
+        item.sessionEffort = 'high';
+        item.lastModel = { known: false };
+      }
+    await route.fulfill({ response, json: data });
+  });
+  await page.goto(base);
+  await page.waitForSelector('[data-session-id="current"]');
+  await page.selectOption('#model', alias);
+  await page.click('[data-session-id="current"] .session-main');
+  await page.locator('#effort label').filter({ hasText: 'xhigh' }).click();
+  assert.ok(await page.isVisible('#effortChoices'));
+  upgraded = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => document.getElementById('effortChoices').hidden);
+  assert.ok(checks >= 2);
+  assert.equal(await page.inputValue('#model'), alias);
+  assert.equal(await page.isChecked('#effort input[value="xhigh"]'), true);
+  assert.equal(await page.isEnabled('#apply'), true);
 });

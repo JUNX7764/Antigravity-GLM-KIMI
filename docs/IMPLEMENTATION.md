@@ -51,6 +51,7 @@ rules/AGENTS.md                  /kimi 触发、单会话锁定、三种响应�
 skills/kimi/SKILL.md             阶段 0 绑定 → 1 把关 → 2 派活 → 3 复核
 skills/kimi/scripts/
   kimi-lib.mjs                   公共库
+  effort.mjs                     档位能力探测、会话判断与任务配置隔离
   run-kimi.mjs                   派活脚本：run / status / stop / bind / show-session
   update-check.mjs               版本检查
   update-plugin.mjs              就地升级
@@ -77,7 +78,7 @@ tests/                           node --test 回归测试
 6. 解读 Kimi 的 `stream-json` 事件，维护进度步骤、日志、拦截、API 错误。
 7. Git 快照、改动文件比对。
 8. 收口遗留任务（`reconcileRuns`）。
-9. 根据 CLI 版本、服务商类型、全局思考设置和会话记录，判断能否独立指定任务档位。
+9. 解析模型声明的档位与历史会话里的思考设置，供 `effort.mjs` 选择生效方式。
 
 ## 4. 状态文件结构
 
@@ -169,7 +170,10 @@ kimi [-S <sessionId>] -m <alias> [--yolo|--auto] -p "<prompt>" --output-format s
 - **永远显式传 `-m`**：不依赖本机的 `default_model`。
 - **权限适配**：启动前实测当前 CLI 的 `-p` 模式是否接受 `--yolo`/`--auto`（Kimi CLI 2.9.0 不支持 `--yolo`）。不支持时，控制台隐藏权限选择器，一律按 `auto`。显式要求 `yolo` 会被 `PERMISSION_UNSUPPORTED` 拦住，要先征得用户同意，再加 `--allow-auto`。
 - **输出写文件而不是管道**：Kimi 用 `detached: true` 在独立进程组里跑，stdout/stderr 直接写日志文件。监督脚本被杀（比如 AGY 取消了等待）时，Kimi 仍会跑完。之后下一次 `status`/`run`/`stop` 调用会按日志把结果补采为 `done`。
-- **思考档位**按显式参数、绑定、项目记忆的顺序选择。仅向子进程设置 `KIMI_MODEL_THINKING_EFFORT`，清除从父进程继承的同名变量。`--effort default` 清除已记住的档位。若环境无法覆盖，继承值会被忽略并提示，显式选择的有效档位会触发 `EFFORT_ISOLATION_UNSUPPORTED`。
+- **思考档位**按显式参数、绑定、项目记忆的顺序选择。`--effort default` 清除已记住的档位。无法应用的继承值会被忽略并提示。显式选择的有效档位无法应用时会触发 `EFFORT_ISOLATION_UNSUPPORTED`。
+- **能力检测**按 CLI 可执行文件签名缓存，文件更换后重新检测。先检查原生档位参数能否通过 `-p` 校验。对声明档位的 OpenAI 兼容线路，插件在临时目录启动独立 CLI，用虚拟模型和本机回环接口检查实际请求中的档位。新会话能传递档位时，再用模拟回复验证续聊是否也能换档。检测不使用用户的模型服务。控制台刷新能力时会保留未提交的选择。
+- **任务配置**优先采用可用的原生参数或子进程变量 `KIMI_MODEL_THINKING_EFFORT`，清除父进程遗留的同名变量。需要独立配置的新会话使用私有的 `KIMI_CODE_HOME`，仅在配置副本中设置 `thinking.effort` 和目标模型已有的 `default_effort`。目录权限为 `0700`，配置为 `0600`，会话和锁仍指向原目录。任务结束后清空副本并将临时目录移入废纸篓。异常中断后，后续操作会核对进程和文件身份再回收。独立配置创建失败时返回 `EFFORT_CONFIG_FAILED`，不会改写全局配置。
+- **历史会话**从 `profile.bind` 和后续 `config.update` 读取原档位。若 CLI 会沿用会话记录，选到不同档位或缺少原记录时必须明确选择沿用原设置或新开会话。控制台选择新会话只改草稿。命令行使用 `run --new-session --effort <档位>`。
 - **跨模型续聊**默认新开会话。`bind --force-resume` 仅在模型不一致时保存一次确认，限定对话、工作区、会话和目标模型。下一次匹配的派活在锁内复核，成功创建子进程才消费确认。启动前被拦截可重试，重新绑定或解除绑定会使原确认失效。`run --force-resume` 仍可单次明确指定。
 - **并发双重检测**：派活前用进程扫描检测一次，登记任务时在文件锁内再核对一次，避免两个派活同时通过。
 - **中断与超时**。`stop` 至少需要一个有效范围，多个范围取交集，`--all` 须单独使用。先发 SIGTERM，3 秒未退出再发 SIGKILL。`--timeout` 到点后走同样的停止路径，状态记为 `timeout`。
@@ -290,7 +294,7 @@ flowchart TD
 
 - 裸 `/kimi` 仍无法让右侧面板自动展开，需要用户点胶囊。
 - Kimi CLI 2.9.0 的 `-p` 模式不支持 `--yolo`，权限实际只有 `auto`。
-- 任务级档位覆盖要求 Kimi CLI 2.9.0 及以上、`type = "kimi"`、模型声明可选档位且已开启思考。通用 OpenAI 兼容线路沿用原设置。历史会话明确关闭思考时无法覆盖，缺少记录时仅能提示无法确认。
+- 任务级档位需要模型声明可选档位并开启思考。没有原生档位参数时需要 Kimi CLI 2.9.0 及以上。CLI 2.10.0 的 OpenAI 兼容线路可以通过独立配置为新会话指定档位，续聊沿用已保存的值。最终推理行为由模型服务决定。
 - 旧版升级器不会渲染绝对命令路径。首次升级后可按说明使用相对路径，运行新版安装脚本或再用新版升级器后生成本机路径。
 - CLI 没有只读的登录态检查，健康检查里 `login` 恒为 `unknown`。
 - 浏览器回归用例需要设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，否则自动跳过。

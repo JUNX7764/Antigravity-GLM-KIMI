@@ -1519,6 +1519,13 @@
     display: none;
   }
 
+  .effort-choices:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s-1);
+    margin-block-start: var(--s-2);
+  }
+
   .segment + .hint {
     margin-block-start: var(--s-1);
   }

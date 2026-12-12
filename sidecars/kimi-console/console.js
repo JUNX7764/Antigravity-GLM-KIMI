@@ -17,6 +17,7 @@ const state = {
   workspace: '',
   convId: window.sidecar?.conversationId ? 'conv-' + String(window.sidecar.conversationId).replace(/^conv-/, '') : (window.sidecar ? '' : 'conv-standalone-debug'),
   models: [],
+  binSignature: '',
   sessions: [],
   sessionOffset: 0,
   sessionHasMore: false,
@@ -275,7 +276,6 @@ function effortUnavailableReason() {
 
 function effortOptions() {
   const model = currentModel();
-  if (effortUnavailableReason()) return [];
   const options = (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
   return options.length ? ['default', ...options.filter((v) => v !== 'default' && v.toLowerCase() !== 'off')] : [];
 }
@@ -290,6 +290,7 @@ function permission() {
 
 // 优先回填当前模型的绑定或项目记忆；没有记录时沿用原档位。
 function preferredEffort(options) {
+  if (effortUnavailableReason()) return options.includes('default') ? 'default' : '';
   const alias = currentModel()?.alias;
   const candidates = [alias && state.status?.binding?.model === alias && state.status?.binding?.effort, alias && state.status?.defaults?.model === alias && state.status?.defaults?.effort];
   return candidates.map((v) => String(v || '').trim()).find((v) => options.includes(v)) || (options.includes('default') ? 'default' : '');
@@ -300,6 +301,12 @@ function renderEfforts(preserve = '') {
   const options = effortOptions();
   state.effortAvailabilityKey = `${currentModel()?.alias || ''}\0${effortUnavailableReason()}`;
   box.replaceChildren();
+  $('effortChoices').hidden = true;
+  $('effortHint').classList.remove('hint-warning');
+  if (!state.models.length) {
+    $('effortHint').textContent = '正在读取思考档位…';
+    return;
+  }
   if (!options.length) {
     const label = document.createElement('label');
     const radio = document.createElement('input');
@@ -317,7 +324,7 @@ function renderEfforts(preserve = '') {
   box.dataset.disabled = 'false';
   box.removeAttribute('aria-disabled');
   const rememberedDraft = state.effortDrafts.get(currentModel()?.alias);
-  const selected = options.includes(preserve) ? preserve : options.includes(rememberedDraft) ? rememberedDraft : preferredEffort(options);
+  const selected = effortUnavailableReason() ? 'default' : options.includes(preserve) ? preserve : options.includes(rememberedDraft) ? rememberedDraft : preferredEffort(options);
   for (const value of options) {
     const label = document.createElement('label');
     const radio = document.createElement('input');
@@ -330,8 +337,45 @@ function renderEfforts(preserve = '') {
     label.append(radio, document.createTextNode(shown));
     box.append(label);
   }
-  const fallback = currentModel()?.defaultEffort;
-  $('effortHint').textContent = fallback && options.includes(fallback) ? `沿用会话或模型设置（模型默认：${fallback}）` : '沿用会话或模型原有设置';
+}
+
+// Show all declared choices. Only the user may decide to leave a conversation.
+function updateEffortHint() {
+  const selected = effort();
+  if (!selected) return false;
+  const unavailable = effortUnavailableReason();
+  if (unavailable) {
+    const conflict = selected !== 'default';
+    $('effortChoices').hidden = true;
+    $('effortHint').classList.toggle('hint-warning', conflict);
+    const hint = conflict ? `${unavailable}，请选「沿用原档位」继续。` : unavailable;
+    if ($('effortHint').textContent !== hint) $('effortHint').textContent = hint;
+    return conflict;
+  }
+  const model = currentModel();
+  const session = state.knownSessions.get(state.selected);
+  const saved = session?.sessionEffort;
+  const fixed = session && (saved === 'off' || (model.resumeEffortMode || model.effortMode) === 'config');
+  const conflict = !!fixed && selected !== 'default' && selected !== saved;
+  const original = saved === 'off' ? '当前会话已关闭思考' : saved ? `当前会话使用 ${saved}` : '无法确认当前会话的档位';
+  let hint;
+  if (conflict) {
+    hint = `${original}。切换到 ${selected} 需要新开会话，原会话会保留。`;
+    $('keepEffort').textContent = saved && saved !== 'off' ? `沿用 ${saved}` : '沿用原设置';
+    $('newEffortSession').textContent = `用 ${selected} 新开会话`;
+    if (!session.isCurrentProject) hint += '新会话将在当前项目中创建。';
+  } else if (fixed) {
+    hint = `${original}，续聊沿用原设置。`;
+  } else if (selected !== 'default') {
+    hint = model.effortMode === 'config' ? `新会话将使用 ${selected}，不影响其他项目。` : `本次任务将使用 ${selected}。`;
+  } else {
+    const fallback = model.defaultEffort;
+    hint = fallback && effortOptions().includes(fallback) ? `沿用会话或模型设置（模型默认：${fallback}）` : '沿用会话或模型原有设置';
+  }
+  $('effortChoices').hidden = !conflict;
+  $('effortHint').classList.toggle('hint-warning', conflict);
+  if ($('effortHint').textContent !== hint) $('effortHint').textContent = hint;
+  return conflict;
 }
 
 /* ----------------------------------------------------------------- 会话 */
@@ -473,7 +517,8 @@ function checkMismatch() {
     row.querySelector('input').checked = row.dataset.sessionId === state.selected;
   }
   const effortKey = `${currentModel()?.alias || ''}\0${effortUnavailableReason()}`;
-  if (state.effortAvailabilityKey !== effortKey) renderEfforts(document.querySelector('input[name="effort"]:checked')?.value || '');
+  if (state.effortAvailabilityKey !== effortKey) renderEfforts();
+  if (updateEffortHint()) $('apply').disabled = true;
   renderContext();
 }
 
@@ -550,8 +595,11 @@ function renderContext() {
   const parts = [model ? (model.displayName || model.alias) : (base.model || '未选择模型')];
   if (model) parts.push(model.isLocal ? '本地' : '云端');
   // 摘要反映已保存的设置。旧档位无法应用时，显示将沿用原有设置。
-  const boundReason = model?.effortUnavailableReason || state.knownSessions.get(base.sessionId)?.effortSessionReason;
-  if (base.effort && !boundReason) parts.push(`思考 ${base.effort}`);
+  const history = state.knownSessions.get(base.sessionId);
+  const boundReason = model?.effortUnavailableReason || history?.effortSessionReason;
+  if (history?.sessionEffort === 'off') parts.push('思考已关闭');
+  else if (history && (model?.resumeEffortMode || model?.effortMode) === 'config') parts.push(history.sessionEffort ? `思考 ${history.sessionEffort}` : '思考 沿用原档位');
+  else if (base.effort && !boundReason) parts.push(`思考 ${base.effort}`);
   else if (model?.supportEfforts?.length) parts.push('思考 沿用原档位');
   parts.push(`权限 ${base.permission}`);
   const boundSession = state.knownSessions.get(base.sessionId);
@@ -1150,6 +1198,11 @@ async function poll(refreshAll = false) {
   try {
     const data = await api('/api/status?' + query({ workspace: state.workspace }));
     if (request !== state.statusRequest) return;
+    const signature = data.cliCapabilities?.binSignature;
+    if (signature && state.binSignature && signature !== state.binSignature) {
+      await loadOptions();
+      if (request !== state.statusRequest) return;
+    }
     const hadStatus = !!state.status;
     const wasRunning = !!state.status?.activeRun;
     const { finished, bindingChanged, directoryChanged } = paintStatus(data);
@@ -1171,7 +1224,7 @@ async function refresh() {
       return;
     }
     if (!state.convId) throw new Error('无法获取当前对话，请在 Antigravity 对话中重新打开控制台');
-    if (!state.models.length) await loadOptions();
+    await loadOptions();
     api('/api/health').then(paintHealth).catch((e) => notice(e.message, 'error'));
     await poll(true);
   } catch (e) {
@@ -1179,15 +1232,26 @@ async function refresh() {
   }
 }
 
+let optionsRequest = 0;
 async function loadOptions() {
+  const request = ++optionsRequest;
   const data = await api('/api/options');
+  if (request !== optionsRequest) return;
+  const previous = state.initialized ? $('model').value : '';
+  const previousEffort = effort();
+  state.binSignature = data.binSignature || '';
   state.doctorCommand = typeof data.doctorCommand === 'string' && data.doctorCommand ? data.doctorCommand : DOCTOR_COMMAND;
   state.models = data.models;
   if (!state.models.length) throw new Error('没有可用模型，请在 config.toml 中配置模型后刷新');
   const local = data.models.filter((m) => m.isLocal).length;
   $('modelStats').textContent = `云端 ${data.models.length - local} 个 · 本地 ${local} 个`;
-  renderModels(data.defaultModel);
-  modelChanged();
+  renderModels(previous || data.defaultModel);
+  if (previous && previous === $('model').value) {
+    renderEfforts(previousEffort);
+    renderQuickPicks();
+    renderLocalNote();
+    checkMismatch();
+  } else modelChanged();
 }
 
 async function deliver(message, completed) {
@@ -1303,7 +1367,17 @@ function bindEvents() {
 
   $('model').addEventListener('change', modelChanged);
   // 思考档位不在 modelChanged 里重绘，但它会改变草稿脏态，必须自己刷新摘要条
-  $('effort').addEventListener('change', () => { state.effortDrafts.set(currentModel()?.alias, effort()); renderContext(); });
+  $('effort').addEventListener('change', () => { state.effortDrafts.set(currentModel()?.alias, effort()); checkMismatch(); });
+  $('keepEffort').addEventListener('click', () => {
+    const original = $('effort').querySelector('input[value="default"]');
+    original?.click();
+    original?.focus();
+  });
+  $('newEffortSession').addEventListener('click', () => {
+    selectSession('');
+    checkMismatch();
+    $('apply').focus();
+  });
   for (const input of document.querySelectorAll('input[name="modelScope"]')) {
     input.addEventListener('change', () => {
       state.modelScope = input.value;
@@ -1402,7 +1476,7 @@ function bindEvents() {
   $('apply').addEventListener('click', () => action($('apply'), async () => {
     if (!state.convId) throw new Error('无法获取当前对话 ID');
     if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目');
-    const result = await post('/api/bind', { workspace: targetWorkspace(), model: $('model').value, permissionMode: permission(), effort: effort(), sessionId: state.selected, forceResume: $('force').checked || boundResumeApproved(state.selected) });
+    const result = await post('/api/bind', { workspace: targetWorkspace(), model: $('model').value, permissionMode: permission(), effort: effortUnavailableReason() ? '' : effort(), sessionId: state.selected, forceResume: $('force').checked || boundResumeApproved(state.selected) });
     state.effortDrafts.clear();
     ++state.statusRequest;
     await poll();

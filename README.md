@@ -162,9 +162,9 @@ kimi [-S <会话ID>] -m <模型> [--auto] -p "<任务指令>" --output-format st
 - 支持时，控制台显示权限选择器，`yolo` 和 `auto` 都能选。
 - 不支持时，控制台隐藏权限选择器，一律按 `auto` 运行。旧的项目记忆里没显式指定权限的 `yolo` 会迁移成 `auto` 并给出提示；显式传 `--permission yolo` 仍会被拦截，需要先征得用户同意，再加 `--allow-auto` 重跑，或用 `bind --permission auto` 让该项目记住。
 
-**思考档位**。插件对 Kimi CLI 2.9.0 及以上、服务商类型为 `kimi`、已开启思考且声明了 `support_efforts` 的模型提供任务级切换。派活时通过子进程的 `KIMI_MODEL_THINKING_EFFORT` 传递档位。选 `--effort default` 可清除记住的档位，沿用模型或历史会话原设置。
+**思考档位**。模型在 `config.toml` 中声明 `support_efforts` 后，控制台会列出可选档位。已开启思考时，Kimi CLI 2.9.0 及以上可使用任务独立设置。插件优先使用可用的 CLI 参数或环境变量。对忽略这些参数的 OpenAI 兼容线路（如 Kimi CLI 2.10.0 下的本地 Qwen），新会话使用独立配置，全局配置保持不变。CLI 更新后会自动重新检测。
 
-通用 OpenAI 兼容线路和明确关闭思考的历史会话无法可靠覆盖档位。继承的设置无法应用时会提示并沿用原设置。明确选择了模型支持但当前环境无法单独应用的档位时，脚本返回 `EFFORT_ISOLATION_UNSUPPORTED`，避免按错误档位运行。模型未声明或未列出的档位会被忽略并提示。
+**历史会话换档**。如果 CLI 会沿用原档位，控制台让你选择继续原会话，或用新档位新开会话。点击「应用配置并同步」后才保存选择，原会话保留。命令行使用 `--effort default` 清除记住的档位并沿用原设置，或在派活时用 `--new-session --effort xhigh` 新开会话（以模型声明的档位为准）。继承的设置无法应用时会提示。明确指定的有效档位无法独立应用时，脚本会在派活前拦截。
 
 **停止任务**。终端执行 `stop` 须指定工作区、对话 ID、任务 ID 中至少一项，同时提供多个条件时须全部匹配。只有单独执行 `stop --all` 才会停止所有受管任务。面板只停止所选任务。
 
@@ -232,6 +232,7 @@ node --test tests/*.test.mjs
 ├── skills/kimi/SKILL.md            协同流程说明：绑定、把关、派活、复核
 ├── skills/kimi/scripts/
 │   ├── kimi-lib.mjs                公共库：config.toml 解析、状态文件、Git 快照、会话读取、并发检测
+│   ├── effort.mjs                  档位能力检测、续聊判断、独立配置与回收
 │   ├── run-kimi.mjs                派活脚本：bind / run / stop / status / show-session
 │   ├── update-check.mjs            版本更新检查：semver 比较、Releases/Tags、24 小时缓存
 │   ├── update-plugin.mjs           就地一键升级：白名单校验、SHA256、备份与失败回滚
