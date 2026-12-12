@@ -153,12 +153,13 @@
           </search>
           <label class="check-row"><input id="showAll" type="checkbox"> 显示其他目录的 Kimi 会话</label>
           <div id="sessions" class="sessions" role="radiogroup" aria-label="选择历史会话"></div>
+          <button id="sessionsMore" class="btn btn-quiet" type="button" hidden>加载更多</button>
           <p id="sessionDirHint" class="hint hint-warning" hidden></p>
           <div id="mismatchBox" class="banner banner-warn" hidden>
             <p id="mismatch" class="hint hint-warning" hidden></p>
             <button id="useSessionModel" class="btn btn-quiet" type="button" hidden>切回该会话原模型</button>
           </div>
-          <label id="forceRow" class="check-row" hidden><input id="force" type="checkbox"> 强制续聊</label>
+          <label id="forceRow" class="check-row" hidden><input id="force" type="checkbox"> <span id="forceLabel">强制续聊</span></label>
         </div>
       </details>
 
@@ -182,7 +183,7 @@
             </div>
           </div>
           <div id="runEmpty" class="empty" hidden>
-            <p>当前没有正在运行的 Kimi 任务。选好模型与会话后点下方主按钮即可派活。</p>
+            <p>暂无任务。同步配置后，在 Antigravity 对话中发送任务要求。</p>
             <button id="goConfig" class="btn" type="button">去配置</button>
           </div>
         </div>
@@ -198,9 +199,9 @@
         </div>
       </section>
 
-      <section class="card" aria-label="执行轨迹与原始日志">
+      <section class="card" aria-label="执行轨迹与最近日志">
         <div class="card-head">
-          <h2>执行轨迹与原始日志</h2>
+          <h2>执行轨迹与最近日志</h2>
           <button id="copyLogs" class="btn btn-quiet" type="button">复制日志</button>
         </div>
         <div class="stack">
@@ -213,7 +214,7 @@
           </div>
           <div id="logList" class="log-list"></div>
           <details>
-            <summary>完整日志</summary>
+            <summary>最近日志（最多 60 条）</summary>
             <div class="details-body">
               <pre id="logs" class="pre">暂无日志</pre>
             </div>
@@ -247,8 +248,8 @@
   </main>
 
   <footer class="footer">
-    <button id="apply" class="btn btn-primary" type="button">应用配置并同步</button>
-    <button id="handoff" class="btn" type="button">仅用 Antigravity</button>
+    <button id="apply" class="btn btn-primary" type="button" disabled>应用配置并同步</button>
+    <button id="handoff" class="btn" type="button" disabled>仅用 Antigravity</button>
     <div class="notice-row">
       <div id="notice" class="notice" role="status" aria-live="polite"></div>
       <button id="noticeClose" class="btn btn-quiet" type="button" hidden>关闭</button>
@@ -264,6 +265,22 @@
       <button class="btn btn-quiet" type="submit" value="close">关闭</button>
     </div>
     <div id="previewBody" class="dialog-body stack"></div>
+  </form>
+</dialog>
+
+<dialog id="deliveryDialog" class="dialog" aria-labelledby="deliveryTitle">
+  <form method="dialog" class="dialog-form">
+    <div class="dialog-head">
+      <h2 id="deliveryTitle">请手动同步到对话</h2>
+      <button class="btn btn-quiet" type="submit">关闭</button>
+    </div>
+    <div class="dialog-body stack">
+      <p id="deliveryReason"></p>
+      <textarea id="deliveryText" readonly rows="10" aria-label="待同步的消息"></textarea>
+    </div>
+    <div class="dialog-foot">
+      <button id="copyDelivery" class="btn btn-primary" type="button">复制全文</button>
+    </div>
   </form>
 </dialog>
 

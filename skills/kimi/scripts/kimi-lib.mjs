@@ -11,7 +11,6 @@
  *   6. createRunProgress() + applyStreamEvent()   解读 stream-json 事件，维护步骤、日志与错误
  *   7. gitSnapshot()            Git 基线与改动摘要
  *   8. reconcileRuns()          收口“监督进程已退出”的遗留任务（按落盘日志补采结果）
- *   9. setConfigThinkingEffort() 安全局部更新 config.toml 的 [thinking].effort（带锁 + 原子写回）
  *
  * 本文件只被 import，不产生任何副作用；直接执行时提供只读诊断子命令：
  *   node kimi-lib.mjs models | sessions [--limit N] [--cwd DIR] | status
@@ -26,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
@@ -309,7 +308,8 @@ class TomlParser {
     this.skipSpaces();
     const value = this.parseValue();
     const owner = this.descendForAssignment(table, parts);
-    owner[parts[parts.length - 1]] = value;
+    const key = parts.at(-1);
+    owner[key] = value;
   }
 
   parseKey() {
@@ -650,7 +650,7 @@ export function parseKimiConfig(opts = {}) {
     warnings.push(`default_model「${defaultModel}」不在 [models.*] 中`);
   }
 
-  // [thinking] 段只读快照：控制台与派活脚本据此展示/同步当前思考档位
+  // 控制台与派活脚本只读 [thinking]，用来判断能否为任务单独指定档位。
   const thinkingTable = isTable(toml.thinking) ? toml.thinking : null;
   const thinking = thinkingTable
     ? { enabled: thinkingTable.enabled === true ? true : thinkingTable.enabled === false ? false : null, effort: str(pick(thinkingTable, "effort")) || null }
@@ -692,7 +692,7 @@ export function suggestModels(config, input) {
 // 思考档位（[thinking].effort）
 // ---------------------------------------------------------------------------
 
-/** 档位取值只允许字母数字与 . _ -，避免把引号、换行等写进 config.toml。 */
+/** 档位取值只允许字母数字与 . _ -，避免传入引号、换行等无效值。 */
 const EFFORT_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** 规范化档位取值：非法（空、含特殊字符）一律返回空串。 */
@@ -717,107 +717,6 @@ export function readConfigThinkingEffort(configPath = paths().config) {
     return isTable(toml.thinking) ? str(pick(toml.thinking, "effort")) || null : null;
   } catch {
     return null;
-  }
-}
-
-const THINKING_HEADER_RE = /^[ \t]*\[[ \t]*thinking[ \t]*\][ \t]*(?:#.*)?$/;
-const ANY_TABLE_HEADER_RE = /^[ \t]*\[/;
-const EFFORT_LINE_RE = /^([ \t]*effort[ \t]*=[ \t]*)([^#]*?)([ \t]*(?:#.*)?)$/;
-
-/**
- * 顶部插入 [thinking] 段是否安全：只有当文件里第一个有效行就是表头（或全是注释/空行）时才安全。
- * 否则根级键值对（如 default_model）会被新插入的表头吞进 [thinking] 段，改用文件末尾追加。
- */
-function canPrependThinkingBlock(lines) {
-  for (const line of lines) {
-    const text = line.trim();
-    if (!text || text.startsWith("#")) continue;
-    return ANY_TABLE_HEADER_RE.test(text);
-  }
-  return true;
-}
-
-/**
- * 纯文本变换：把 [thinking] 段下的 effort 改成 value，其余内容（注释、格式、其它段）逐字保留。
- * - 段内已有 effort 行：只替换该行的值部分（保留缩进与行尾注释）。
- * - 段存在但没有 effort 行：紧跟表头插入一行。
- * - 段不存在：安全时在文件顶部追加整段，否则追加到文件末尾（顶部插入会把根级键吞进新段）。
- */
-export function applyThinkingEffort(text, value) {
-  const src = String(text ?? "");
-  const eol = src.includes("\r\n") ? "\r\n" : "\n";
-  const lines = src.split(/\r?\n/);
-  const headerIndex = lines.findIndex((line) => THINKING_HEADER_RE.test(line));
-
-  if (headerIndex >= 0) {
-    let end = lines.length;
-    for (let i = headerIndex + 1; i < lines.length; i += 1) {
-      if (ANY_TABLE_HEADER_RE.test(lines[i])) {
-        end = i;
-        break;
-      }
-    }
-    for (let i = headerIndex + 1; i < end; i += 1) {
-      const match = EFFORT_LINE_RE.exec(lines[i]);
-      if (!match) continue;
-      const replaced = `${match[1]}"${value}"${match[3]}`;
-      if (replaced === lines[i]) return src;
-      const out = lines.slice();
-      out[i] = replaced;
-      return out.join(eol);
-    }
-    const out = lines.slice();
-    out.splice(headerIndex + 1, 0, `effort = "${value}"`);
-    return out.join(eol);
-  }
-
-  const block = ["[thinking]", "enabled = true", `effort = "${value}"`];
-  if (canPrependThinkingBlock(lines)) {
-    const out = block.concat(lines);
-    if (out[block.length] !== "") out.splice(block.length, 0, "");
-    return out.join(eol);
-  }
-  const out = lines.slice();
-  if (out.length && out[out.length - 1].trim() !== "") out.push("");
-  out.push(...block);
-  return out.join(eol);
-}
-
-/**
- * 安全局部更新 config.toml 的 [thinking].effort：带锁 + 原子写回，只改这一行。
- * 仅允许写入 supportEfforts 中的合法值；effort 为空/未指定、或模型没有可用档位时一律跳过，不触碰文件。
- * 返回 { ok, changed, effort, reason, path }；任何失败都不会留下半截文件。
- */
-export function setConfigThinkingEffort(effort, configPath = paths().config, opts = {}) {
-  const value = normalizeEffort(effort);
-  if (!value) return { ok: false, changed: false, effort: null, reason: "empty" };
-  const allowed = (Array.isArray(opts.supportEfforts) ? opts.supportEfforts : []).map((item) => str(item).trim()).filter(Boolean);
-  if (!allowed.length) return { ok: false, changed: false, effort: null, reason: "unsupported-model" };
-  if (!allowed.includes(value)) return { ok: false, changed: false, effort: null, reason: "not-allowed", supportEfforts: allowed };
-  if (!fs.existsSync(configPath)) return { ok: false, changed: false, effort: null, reason: "missing-config" };
-
-  try {
-    return withFileLock(
-      `${configPath}.lock`,
-      () => {
-        const original = fs.readFileSync(configPath, "utf8");
-        const next = applyThinkingEffort(original, value);
-        if (next === original) return { ok: true, changed: false, effort: value, reason: "unchanged", path: configPath };
-        let mode = 0o600;
-        try {
-          mode = fs.statSync(configPath).mode & 0o777;
-        } catch {
-          // 取不到权限时按仅本人可读写
-        }
-        const tmp = `${configPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
-        fs.writeFileSync(tmp, next, { encoding: "utf8", mode });
-        fs.renameSync(tmp, configPath);
-        return { ok: true, changed: true, effort: value, reason: "updated", path: configPath };
-      },
-      { timeoutMs: opts.timeoutMs ?? 3000, staleMs: opts.staleMs ?? 5000 },
-    );
-  } catch (error) {
-    return { ok: false, changed: false, effort: null, reason: "write-failed", message: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -1090,6 +989,26 @@ export function scanWire(sessionDir, { types = [], tailBytes = null } = {}) {
     }
   }
   return events;
+}
+
+/** 读取会话最后一次保存的思考状态，兼容新旧字段及后续 config.update。 */
+export function readSessionThinkingEffort(sessionDir) {
+  let value = null;
+  for (const event of scanWire(sessionDir, { types: ["profile.bind", "config.update"] })) {
+    if (event.type === "profile.bind") value = str(event.thinkingEffort ?? event.thinkingLevel).trim().toLowerCase() || null;
+    else if (event.thinkingEffort !== undefined || event.thinkingLevel !== undefined) value = str(event.thinkingEffort ?? event.thinkingLevel).trim().toLowerCase() || null;
+  }
+  return value;
+}
+
+/** 返回无法可靠采用任务级档位的原因；null 表示当前配置可使用进程级覆盖。 */
+export function effortIsolationReason({ config, model, version, sessionDir } = {}) {
+  const match = str(version).trim().match(/^(\d+)\.(\d+)\.(\d+)(?:\s|$)/);
+  if (!match || !(Number(match[1]) > 2 || (Number(match[1]) === 2 && Number(match[2]) >= 9))) return "当前 CLI 版本未验证支持任务级档位";
+  if (model?.providerType !== "kimi") return "当前模型线路不支持任务级档位覆盖";
+  if (config?.thinking?.enabled === false || str(config?.thinkingEffort).trim().toLowerCase() === "off") return "配置已关闭思考";
+  if (sessionDir && readSessionThinkingEffort(sessionDir) === "off") return "历史会话的思考状态为 off";
+  return null;
 }
 
 // 钩子注入块与系统提醒块：它们混在 turn.prompt.input 里，不是用户真正写的正文
@@ -1454,7 +1373,7 @@ export function applyStreamEvent(progress, event) {
   } else if (event.type === "turn.step.retrying") {
     appendRunLog(progress, "system", `重试 ${event.next_attempt}/${event.max_attempts}：${event.error_name || ""} ${oneLine(event.error_message, 160)}`);
     setProgressStep(progress, `重试中（${event.error_name || "unknown"}）…`);
-  } else if (event.role === "assistant" && Array.isArray(event.tool_calls)) {
+  } else if (event.role === "assistant" && Array.isArray(event.tool_calls) && event.tool_calls.length) {
     const names = [];
     if (!isTable(progress.toolCallNames)) progress.toolCallNames = {};
     for (const call of event.tool_calls) {
@@ -1654,6 +1573,22 @@ export function activeRuns(status) {
   return runs;
 }
 
+/** 调用方已按工作区筛选；无对话 ID 的终端任务只在有工作区范围时共享。 */
+export function belongsToConv(run, wanted, includeManual = true) {
+  if (!wanted) return true;
+  const id = normalizeConvId(run.convId);
+  return id ? id === wanted : includeManual;
+}
+
+export function latestFinishedRun(status, matches) {
+  let latest = null;
+  for (const run of [...Object.values(status.runs), status.lastRun]) {
+    if (!run || ["starting", "running"].includes(run.status) || !matches(run)) continue;
+    if (!latest || (run.finishedAt || 0) > (latest.finishedAt || 0)) latest = run;
+  }
+  return latest;
+}
+
 /** 用 runs 里仍处于 starting/running 的任务刷新 activeRun（保留最近启动的一个）；不改动 lastRun。 */
 export function syncActiveRun(status) {
   const live = activeRuns(status).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
@@ -1849,6 +1784,7 @@ export function setConversation(status, convId, binding = {}) {
     else delete next.effort;
   }
   next.convId = key;
+  next.revision = randomUUID();
   next.boundAt = previous?.boundAt || now;
   next.updatedAt = now;
   status.conversations[key] = next;
@@ -2082,7 +2018,7 @@ export function getCliCapabilities(opts = {}) {
 export function gitCapture(cwd, args, timeoutMs = 15000) {
   const res = spawnSync("git", ["--no-optional-locks", "-c", "core.quotepath=false", ...args], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 });
   if (res.error || res.status !== 0) return null;
-  return (res.stdout || "").replace(/\s+$/, "");
+  return (res.stdout || "").replace(/\n$/, "");
 }
 
 /**
@@ -2099,21 +2035,28 @@ export function gitSnapshot(workspace, { withDiffStat = true } = {}) {
     isRepo: true,
     branch: gitCapture(dir, ["rev-parse", "--abbrev-ref", "HEAD"]),
     head,
-    status: gitCapture(dir, ["status", "--short", "--", "."]) || "",
-    diffStat: withDiffStat ? gitCapture(dir, ["diff", "--stat", ...(head ? ["HEAD"] : ["--cached"]), "--", "."]) || "" : "",
+    status: gitCapture(dir, ["-c", "status.relativePaths=true", "status", "--short", "--untracked-files=all", "--", "."]) || "",
+    diffStat: withDiffStat ? gitCapture(dir, ["diff", "--relative", "--stat", ...(head ? ["HEAD"] : ["--cached"]), "--", "."]) || "" : "",
   };
 }
 
-/** 解析 `git status --short`，返回 [{ code, path }]（重命名形如 "R  old -> new" 时取新路径）。 */
+// core.quotepath=false 仍会给含空格或控制字符的路径加引号并使用 C 风格转义。
+function gitPath(raw) {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const escapes = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+  return raw.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, ch) =>
+    ch.length === 3 ? String.fromCharCode(parseInt(ch, 8)) : escapes[ch] ?? ch);
+}
+
+/** 只对 R/C 状态拆分新旧路径，普通文件名也可能包含箭头。 */
 export function parseGitStatus(statusText) {
   const out = [];
   for (const line of String(statusText || "").split("\n")) {
     if (!line.trim()) continue;
     const code = line.slice(0, 2);
-    let filePath = line.slice(3).trim();
-    const renamed = /^(.*) -> (.*)$/.exec(filePath);
-    if (renamed) filePath = renamed[2];
-    out.push({ code, path: filePath });
+    const raw = line.slice(3);
+    const renamed = /[RC]/.test(code) && /^("(?:\\.|[^"\\])*"|[^"]+?) -> (.+)$/.exec(raw);
+    out.push(renamed ? { code, path: gitPath(renamed[2]), oldPath: gitPath(renamed[1]) } : { code, path: gitPath(raw) });
   }
   return out;
 }

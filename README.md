@@ -1,18 +1,19 @@
 # Antigravity × Kimi Code 协同插件
 
-kimi-collaborator v0.1.2。让 Antigravity 和 Kimi Code CLI 在同一个窗口里分工干活：Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿、现场自测。在 Antigravity 对话里敲 `/kimi`，右侧就会打开 Kimi 控制台。
+Antigravity 负责聊清需求、把关方案和验收，Kimi Code CLI 负责改代码、出初稿和自测。在 Antigravity 对话里输入 `/kimi`，再点回复里的「Kimi 控制台」打开右侧面板。本文对应当前仓库，已发布版本的功能可能有所不同。
 
 ## 核心特性
 
-- **右侧三标签页控制台**。「配置与会话」选模型、权限档位、思考档位和历史会话；「任务与对话」看实时进度、当前会话的最近几轮问答、执行轨迹与原始日志；「改动 Diff」看文件级增删行数和 unified diff 预览。
-- **按项目自动记忆模型**。每个工作区记住上次用的模型、权限档位和思考档位，代码仓库用云端编码模型、写作目录用本地模型，互不干扰。新项目首次默认 `kimi-code/k3.1-pro`。
-- **思考档位分段切换**。模型在 `config.toml` 里声明了 `support_efforts` 时，控制台才出现档位开关；切换模型会自动重算可选项。派活启动 Kimi 之前，脚本用带锁的原子写回把档位同步到 `config.toml` 的 `[thinking].effort`，只改这一行，其余配置、格式和注释逐字保留。
-- **历史会话预览、防串台与原位续聊**。列表里每条会话都能点「预览」看最近几轮问答（只读本地记录，不调用模型、不耗额度）。选中的会话与目标模型不一致时，尤其是云端和本地之间切换，默认自动新开会话；确认要接着聊才勾选「强制续聊」。绑定之后不指定会话就自动沿用当前会话继续。
-- **多对话任务隔离与并发拦截**。控制台只显示当前对话发起的任务，停止任务也不会碰到别的对话。派活前会检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中就拒绝，避免两个 Agent 互相覆盖改动。
-- **一键切回「仅用 Antigravity」**。点底部按钮或直接说这句话，插件会把最近的历史进展和当前 Git 改动整理成一段交接文本发给 Antigravity，并解除当前对话的绑定。
+- **右侧三标签页控制台**。「配置与会话」选模型、权限档位、思考档位和历史会话；「任务与对话」看实时进度、当前会话的最近几轮问答、执行轨迹与最近 60 条日志；「改动 Diff」看文件级增删行数和 unified diff 预览。
+- **按项目自动记忆模型**。每个工作区记住上次用的模型、权限档位和思考档位。新项目优先显示 `kimi-code/k3.1-pro`。未配置该模型时，控制台预选第一个可用模型，点击应用后完成绑定。
+- **思考档位按任务隔离**。支持切换的模型可为不同项目分别选择档位。并行派活时，每个子进程使用自己的设置，全局 `config.toml` 保持原样。
+- **历史会话分页和预览**。每页加载 30 条，搜索覆盖全部匹配的会话。预览只读本地记录，不耗模型额度。跨模型默认新开会话，勾选「强制续聊」仅确认下一次匹配的派活。启动前被拦截时保留这次确认。
+- **跨目录绑定**。绑定其他目录的会话后，任务、历史、停止操作、改动和交接都跟随绑定目录。只浏览其他会话不会切换正在监看的项目。解除绑定后，面板回到宿主工作区。
+- **多对话任务隔离与并发拦截**。控制台显示本对话的任务和同目录中未指定对话的终端任务。停止时会核对发起对话和任务 ID。派活前会检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中就拒绝，避免两个 Agent 互相覆盖改动。
+- **一键切回「仅用 Antigravity」**。点底部按钮或直接说这句话，插件会把最近的历史进展和当前 Git 改动整理成一段交接文本发给 Antigravity，并解除当前对话的绑定。如果消息发送失败，控制台会保留交接原文，方便手动复制。
 - **任务不会因为等待被取消而丢**。Kimi 在独立进程组里运行，输出写日志文件；即使这次等待被结束，Kimi 仍会跑完，之后用状态查询补采结果。
 - **零 npm 依赖**。插件脚本只用 Node 内置模块，装好 Node 就能跑。
-- **低调的版本更新提示**。顶栏常驻版本号按钮，后台每 24 小时静默查一次 GitHub，有新版本只在按钮右上角挂一个 6px 小点，不弹窗打扰。点版本号才会打开弹窗并强制检查：有新版本时展示「当前 → 最新」与更新说明，点「立即升级」就在弹窗里看进度（准备 → 下载 → 校验 → 安装）。升级由脱离当前进程组的独立脚本执行，侧车重启不会打断；安装失败自动回滚旧插件。有 Kimi 任务在跑时会拒绝升级。
+- **低调的版本更新提示**。顶栏常驻版本号按钮，打开控制台时静默检查 GitHub，结果缓存 24 小时，有新版本只在按钮右上角挂一个 6px 小点，不弹窗打扰。点版本号才会打开弹窗并强制检查：有新版本时展示「当前 → 最新」与更新说明，点「立即升级」就在弹窗里看进度（准备 → 下载 → 校验 → 安装）。升级由脱离当前进程组的独立脚本执行，侧车重启不会打断；安装失败自动回滚旧插件。有 Kimi 任务在跑时会拒绝升级。
 
 ## 环境要求
 
@@ -42,7 +43,9 @@ agy plugin validate --strict "$PWD"
 bash scripts/install.sh
 ```
 
-`scripts/install.sh` 依次执行 `agy plugin validate --strict`、 `agy plugin install` 和 `agy plugin enable kimi-collaborator`，会改动宿主插件环境。只做开发调试不需要跑这一步。
+`scripts/install.sh` 会安装并启用插件。脚本按当前用户的安装目录生成一份临时副本，在安装前后严格校验并核对文件内容，源码保持原样。只做开发调试时可跳过安装。
+
+新版安装脚本和升级器会把命令写成可供 Always Allow 识别的绝对路径。用旧版升级器首次更新的用户仍能按技能说明从插件根目录执行相对路径命令。如需立即生成绝对路径，可从新版源码运行安装脚本。
 
 ## 快速上手
 
@@ -50,7 +53,7 @@ bash scripts/install.sh
 2. 在「配置与会话」里选模型（可按全部 / 云端 / 本地筛选）、权限档位、思考档位，以及新开独立会话还是接续某条历史会话，然后点「应用配置并同步」。
 3. 绑定之后这个对话自动锁定，后续普通消息不用再敲 `/kimi`，直接提需求即可。再次输入 `/kimi` 表示要重新换模型、档位或会话。
 4. 大需求和架构调整由 Antigravity 先出方案并停下等拍板；已拍板范围内的小修直接派给 Kimi，做完由 Antigravity 复核。
-5. 运行中在「任务与对话」看进度、展开日志或停止任务，在「改动 Diff」看本次改动。
+5. 运行中在「任务与对话」看进度、展开日志或停止任务，在「改动 Diff」看当前工作区的未提交改动，包含派活前就存在的改动。
 6. 说「仅用 Antigravity」或「结束协同」解除绑定；想换项目或模型就再敲一次 `/kimi`。
 
 ## 工作原理
@@ -116,14 +119,16 @@ flowchart TD
     G1 -->|"否"| B1["MODEL_REQUIRED<br/>MODEL_NOT_FOUND"]
     G1 -->|"是"| G2{"权限档位可用？<br/>CLI 不支持 yolo 时"}
     G2 -->|"否"| B2["PERMISSION_UNSUPPORTED<br/>需先征得用户同意"]
-    G2 -->|"是"| G3{"续聊的会话<br/>和目标模型一致？"}
-    G3 -->|"不一致"| N1["自动新开会话防串台"]
-    G3 -->|"一致"| G4
-    N1 --> G4{"同工作区<br/>已有 Kimi 进程？"}
+    G2 -->|"是"| G3{"会话模型变更<br/>且尚未确认？"}
+    G3 -->|"是"| N1["自动新开会话防串台"]
+    G3 -->|"否"| GE
+    N1 --> GE{"明确选择的档位<br/>能独立生效？"}
+    GE -->|"否"| BE["EFFORT_ISOLATION_UNSUPPORTED"]
+    GE -->|"是或沿用原设置"| G4{"同工作区<br/>已有 Kimi 进程？"}
     G4 -->|"是"| B3["CONCURRENT_KIMI"]
-    G4 -->|"否"| P1["记录 Git 基线<br/>同步思考档位到 config.toml"]
-    P1 --> P2["加锁登记任务<br/>并发再核对一次"]
-    P2 --> P3["启动 Kimi<br/>独立进程组，输出写日志"]
+    G4 -->|"否"| P1["记录 Git 基线"]
+    P1 --> P2["加锁复核并发并登记任务"]
+    P2 --> P3["复核续聊确认并启动 Kimi<br/>仅向子进程传入档位，输出写日志"]
     P3 --> P4["每 250ms 跟踪日志<br/>400ms 节流落盘进度"]
     P4 --> P5["收口：退出码、耗时<br/>git status、diff、改动文件"]
     P5 --> E(["输出 JSON，Antigravity 复核"])
@@ -157,7 +162,11 @@ kimi [-S <会话ID>] -m <模型> [--auto] -p "<任务指令>" --output-format st
 - 支持时，控制台显示权限选择器，`yolo` 和 `auto` 都能选。
 - 不支持时，控制台隐藏权限选择器，一律按 `auto` 运行。旧的项目记忆里没显式指定权限的 `yolo` 会迁移成 `auto` 并给出提示；显式传 `--permission yolo` 仍会被拦截，需要先征得用户同意，再加 `--allow-auto` 重跑，或用 `bind --permission auto` 让该项目记住。
 
-**思考档位只在模型声明 `support_efforts` 时生效**。档位随绑定写进对话记录和项目记忆。派活启动 Kimi 之前，脚本用带锁的原子写回把生效档位同步到 `config.toml` 的 `[thinking].effort`：文件里已有 `[thinking]` 段就只改 `effort` 那一行，没有就安全追加，其余内容逐字不动。模型不支持档位时既不记录也不改文件；传了非法档位只会提示，不会阻断派活。
+**思考档位**。插件对 Kimi CLI 2.9.0 及以上、服务商类型为 `kimi`、已开启思考且声明了 `support_efforts` 的模型提供任务级切换。派活时通过子进程的 `KIMI_MODEL_THINKING_EFFORT` 传递档位。选 `--effort default` 可清除记住的档位，沿用模型或历史会话原设置。
+
+通用 OpenAI 兼容线路和明确关闭思考的历史会话无法可靠覆盖档位。继承的设置无法应用时会提示并沿用原设置。明确选择了模型支持但当前环境无法单独应用的档位时，脚本返回 `EFFORT_ISOLATION_UNSUPPORTED`，避免按错误档位运行。模型未声明或未列出的档位会被忽略并提示。
+
+**停止任务**。终端执行 `stop` 须指定工作区、对话 ID、任务 ID 中至少一项，同时提供多个条件时须全部匹配。只有单独执行 `stop --all` 才会停止所有受管任务。面板只停止所选任务。
 
 **命令行等价写法**（`skills/kimi/scripts/run-kimi.mjs`）：
 
@@ -170,7 +179,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "c
   [--new-session] [--timeout <秒>] [--prompt-file <指令文件>]
 
 node skills/kimi/scripts/run-kimi.mjs status "/绝对路径/工作区" --conv-id "conv-<对话ID>"
-node skills/kimi/scripts/run-kimi.mjs stop --workspace "/绝对路径/工作区" [--run-id <任务ID>]
+node skills/kimi/scripts/run-kimi.mjs stop --workspace "/绝对路径/工作区" --conv-id "conv-<对话ID>" --run-id "<任务ID>"
 node skills/kimi/scripts/run-kimi.mjs show-session <会话ID> --turns 4
 node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<对话ID>" --clear
 ```
@@ -210,7 +219,7 @@ KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
 node --test tests/*.test.mjs
 ```
 
-共 60 个用例；其中浏览器回归用例需要同时设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，没设置时自动跳过。
+浏览器回归用例需要同时设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，没设置时自动跳过。
 
 ## 目录结构
 
@@ -230,15 +239,18 @@ node --test tests/*.test.mjs
 ├── sidecars/kimi-console/
 │   ├── sidecar.json                侧车清单：node server.mjs，界面挂在右侧面板
 │   ├── server.mjs                  侧车服务与 /api/* 路由，把前端三个文件内联成单页
+│   ├── history-worker.mjs          后台读取会话、分页、缓存摘要、绑定和交接
 │   ├── index.html                  控制台页面模板
 │   ├── console.css                 控制台样式
 │   ├── console.js                  控制台交互逻辑
 │   └── handoff.mjs                 「仅用 Antigravity」交接文本生成
 ├── scripts/doctor.sh               只读环境体检
 ├── scripts/install.sh              严格校验、安装并启用
+├── scripts/prepare-install.mjs     生成当前用户的安装副本，核对安装内容
 ├── tests/
 │   ├── kimi-lib.test.mjs
 │   ├── kimi-run.test.mjs
+│   ├── kimi-install.test.mjs
 │   ├── kimi-update.test.mjs
 │   └── kimi-console.test.mjs
 └── .gitignore

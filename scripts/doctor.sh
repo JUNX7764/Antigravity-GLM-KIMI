@@ -59,14 +59,18 @@ fi
 # ---------------------------------------------------------------------------
 section "2. 插件脚本语法"
 if command -v node >/dev/null 2>&1; then
-  for script in "$LIB" "$RUNNER" "$HOOK"; do
+  for script in "$LIB" "$RUNNER" "$HOOK" \
+    "$ROOT/skills/kimi/scripts/update-check.mjs" "$ROOT/skills/kimi/scripts/update-plugin.mjs" \
+    "$ROOT/scripts/prepare-install.mjs" "$ROOT/sidecars/kimi-console/history-worker.mjs" \
+    "$ROOT/sidecars/kimi-console/server.mjs" "$ROOT/sidecars/kimi-console/handoff.mjs" "$ROOT/sidecars/kimi-console/console.js"; do
     if [ -f "$script" ]; then
       if node --check "$script" >/dev/null 2>&1; then ok "语法正确：${script#"${ROOT}"/}"; else fail "语法错误：${script#"${ROOT}"/}"; fi
     else
       fail "缺少文件：${script#"${ROOT}"/}"
     fi
   done
-  for file in plugin.json hooks.json rules/AGENTS.md skills/kimi/SKILL.md; do
+  for file in plugin.json hooks.json rules/AGENTS.md skills/kimi/SKILL.md \
+    sidecars/kimi-console/sidecar.json sidecars/kimi-console/index.html sidecars/kimi-console/console.css; do
     if [ -f "${ROOT}/${file}" ]; then ok "存在：${file}"; else fail "缺少文件：${file}"; fi
   done
   if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "${ROOT}/plugin.json" >/dev/null 2>&1; then
@@ -140,7 +144,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-section "5. 本地模型端点（127.0.0.1:8001，2 秒超时）"
+section "5. 本地模型端点（2 秒超时）"
 if command -v curl >/dev/null 2>&1; then
   HTTP_CODE="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$LOCAL_ENDPOINT" 2>/dev/null)"
   if [ "$HTTP_CODE" = "200" ]; then
@@ -179,7 +183,7 @@ if command -v agy >/dev/null 2>&1; then
   ok "agy ${AGY_VER}（$(command -v agy)）"
 
   PLUGINS_JSON="$(agy plugin list --json 2>/dev/null)"
-  if [ -n "$PLUGINS_JSON" ]; then
+  if [ "$(printf '%s' "$PLUGINS_JSON" | json_pick 'Array.isArray(value)')" = "true" ]; then
     # 其他插件是否占用了 kimi 技能名或 kimi-telemetry 钩子名
     OCCUPIED="$(printf '%s' "$PLUGINS_JSON" | json_pick 'value.filter((p) => p.name !== process.argv[2] && ((p.skills || []).includes("kimi") || (p.hooks || []).includes("kimi-telemetry"))).map((p) => p.name).join(", ")' "$PLUGIN_NAME")"
     if [ -n "$OCCUPIED" ]; then fail "以下插件已占用 kimi 技能名或 kimi-telemetry 钩子名：${OCCUPIED}"; else ok "没有其他插件占用 kimi 技能名或 kimi-telemetry 钩子名"; fi
@@ -197,7 +201,7 @@ if command -v agy >/dev/null 2>&1; then
       info "未检测到已启用的 codex-collaborator 插件"
     fi
   else
-    warn "无法读取已安装插件清单（agy plugin list --json 无输出）"
+    warn "无法确认已安装插件及名称冲突（agy plugin list --json 未返回有效列表）"
   fi
 
   # 用户级技能/命令/钩子里是否有同名的 kimi

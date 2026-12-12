@@ -3,10 +3,10 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
 import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
 import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
-import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runner = path.resolve(here, '../../skills/kimi/scripts/run-kimi.mjs');
@@ -46,15 +46,6 @@ function directoryExists(dir) {
   if (!dir || !String(dir).trim()) return false;
   try { return fs.statSync(dir).isDirectory(); } catch { return false; }
 }
-function validateSessionDirectory(session) {
-  if (session && !directoryExists(session.workDir || session.projectWorkDir)) throw new Error('所选会话的工作目录不存在或不是文件夹，请选择其他会话');
-}
-function currentSession(id) {
-  if (!id) return null;
-  const session = lib.findSession(id, { timeoutMs: 3000 });
-  if (!session) throw new Error('找不到所选历史会话');
-  return session;
-}
 function capabilities(status) {
   const signature = lib.kimiBinSignature();
   if (status.cliCapabilities?.binSignature === signature) return status.cliCapabilities;
@@ -63,59 +54,79 @@ function capabilities(status) {
 }
 function options() {
   const c = config();
-  const groups = Object.values(c.models.reduce((out, model) => {
+  const version = capabilities(lib.readStatus()).kimiVersion;
+  const models = c.models.map((model) => ({ ...model, effortUnavailableReason: lib.effortIsolationReason({ config: c, model, version }) }));
+  const groups = Object.values(models.reduce((out, model) => {
     (out[model.provider] ||= { provider: model.provider, models: [] }).models.push(model);
     return out;
   }, {}));
-  return { ok: true, groups, models: c.models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
+  const doctorPath = path.resolve(here, '../../scripts/doctor.sh');
+  const doctorCommand = `bash '${doctorPath.replace(/'/g, "'\\''")}'`;
+  return { ok: true, doctorCommand, groups, models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
+}
+// One reusable worker retains bounded metadata and a short-lived listing snapshot.
+let historyWorker, historySequence = 0;
+const historyPending = new Map();
+function getHistoryWorker() {
+  if (historyWorker) return historyWorker;
+  const worker = new Worker(new URL('./history-worker.mjs', import.meta.url));
+  historyWorker = worker;
+  worker.on('message', ({ id, result, error, data, status }) => {
+    const pending = historyPending.get(id); if (!pending) return;
+    historyPending.delete(id); if (error) { const e = new Error(error); e.data = data; e.status = status; pending.reject(e); } else pending.resolve(result);
+  });
+  const failed = (error) => {
+    if (historyWorker === worker) historyWorker = null;
+    for (const pending of historyPending.values()) pending.reject(error);
+    historyPending.clear();
+  };
+  worker.on('error', failed);
+  worker.on('exit', (code) => { if (historyWorker === worker) failed(new Error(`历史读取线程已退出（${code}）`)); });
+  return worker;
+}
+function history(type, params) {
+  const id = ++historySequence;
+  return new Promise((resolve, reject) => {
+    historyPending.set(id, { resolve, reject });
+    try { getHistoryWorker().postMessage({ id, type, params }); }
+    catch (error) { historyPending.delete(id); reject(error); }
+  });
 }
 function sessions(p) {
-  const c = config(), dir = workspace(p), query = String(p.q || '').toLowerCase();
-  const result = lib.listKimiSessions({ all: true, limit: 0, timeoutMs: 4000 });
-  // 先按目录范围过滤，再补摘要：只有可能被展示的会话才去读 wire.jsonl
-  const items = result.sessions.filter((s) => {
-    const w = s.workDir || s.projectWorkDir;
-    if (w && /(?:^|[\\/])scratch\.tmp(?:[\\/]|$)/.test(w) && !fs.existsSync(w)) return false;
-    return yes(p.all) || (!!w && lib.sameDir(w, dir));
-  }).map((s) => {
-    const w = s.workDir || s.projectWorkDir;
-    const sessionDir = s.sessionDir || lib.findSessionDir(s.id);
-    // 标题与上次提问都为空时才去读 wire.jsonl 头部取首句摘要，避免列表里只剩一串 session ID；
-    // 有标题的会话一律不读，读不到也不编造，前端会退回显示会话 ID。
-    const summary = !s.title && !s.lastPrompt ? lib.readFirstUserPrompt(sessionDir) : '';
-    return { ...s, ...(summary ? { lastPrompt: summary, summaryFromWire: true } : {}), isCurrentProject: !!w && lib.sameDir(w, dir), workDirExists: directoryExists(w), lastModel: lib.resolveSessionModel(sessionDir, c) };
-  }).filter((s) => {
-    const w = s.workDir || s.projectWorkDir;
-    return !query || [s.title, s.lastPrompt, s.id, w].some((x) => String(x || '').toLowerCase().includes(query));
-  });
-  items.sort((a, b) => Number(b.isCurrentProject) - Number(a.isCurrentProject) || (b.updatedAt || 0) - (a.updatedAt || 0));
-  return { ok: true, sessions: items, source: result.source };
+  const saved = lib.readStatus().cliCapabilities;
+  const signature = lib.kimiBinSignature();
+  const known = saved?.binSignature === signature ? saved : capabilityCache?.binSignature === signature ? capabilityCache : null;
+  return history('list', { ...p, workspace: effectiveWorkspace(p), cliVersion: known?.kimiVersion || null });
 }
 function requestedConvId(p) { return lib.normalizeConvId(p.convId || p.conversationId || p.conv); }
-// 多对话隔离：带 convId 时只看本对话的任务，以及没有 convId 的终端手动同工作区任务；绝不回退到别的对话
-function belongsToConv(run, wanted) {
-  if (!wanted) return true;
-  const runConv = lib.normalizeConvId(run?.convId);
-  return !runConv || runConv === wanted;
+function effectiveWorkspace(p) {
+  const id = requestedConvId(p);
+  const binding = id && lib.getConversation(lib.readStatus(), id);
+  return lib.normalizeWorkspace(binding?.workspace || p.workspace || process.cwd());
 }
-function status(p) {
-  const dir = workspace(p);
+function reconciledStatus() {
   let state = lib.readStatus();
-  // 监督进程已退出的任务在这里主动收口，避免控制台长期挂着“运行中”
-  if (lib.activeRuns(state).some((r) => { const pid = r.supervisorPid || r.pid; return !pid || !lib.isPidAlive(pid); })) {
+  if (lib.selectOrphanCandidates(state, { maxAgeMs: 0 }).length) {
     lib.reconcileRuns();
     state = lib.readStatus();
   }
+  return state;
+}
+function status(p) {
+  const hostWorkspace = lib.normalizeWorkspace(p.workspace || process.cwd());
+  const state = reconciledStatus();
   const wanted = requestedConvId(p);
   const binding = lib.getConversation(state, wanted);
-  const runs = lib.activeRuns(state).filter((r) => lib.sameDir(r.workspace, dir) && belongsToConv(r, wanted)).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  const dir = binding?.workspace ? lib.normalizeWorkspace(binding.workspace) : hostWorkspace;
+  const matches = (r) => lib.sameDir(r.workspace, dir) && lib.belongsToConv(r, wanted);
+  const runs = lib.activeRuns(state).filter(matches).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   const activeRun = runs[0] || null;
-  const lastRun = Object.values(state.runs).filter((r) => lib.sameDir(r.workspace, dir) && !['starting','running'].includes(r.status) && belongsToConv(r, wanted)).sort((a,b) => (b.finishedAt || 0) - (a.finishedAt || 0))[0] || (state.lastRun && lib.sameDir(state.lastRun.workspace, dir) && belongsToConv(state.lastRun, wanted) ? state.lastRun : null);
+  const lastRun = lib.latestFinishedRun(state, matches);
   const run = activeRun || lastRun;
   const elapsedSeconds = activeRun ? Math.max(0, Math.floor((Date.now() - (activeRun.startedAt || Date.now())) / 1000)) : (run?.durationS || 0);
   let cfg = null;
   try { cfg = config(); } catch { cfg = null; }
-  return { ok: true, workspace: dir, binding, defaults: lib.getWorkspaceDefault(state, dir, cfg), activeRun, lastRun, elapsedSeconds, cliCapabilities: capabilities(state), health: healthCache };
+  return { ok: true, workspace: dir, hostWorkspace, workspaceExists: directoryExists(dir), binding, defaults: lib.getWorkspaceDefault(state, dir, cfg), activeRun, lastRun, elapsedSeconds, cliCapabilities: capabilities(state), health: healthCache };
 }
 async function health() {
   let c, configError = '';
@@ -127,37 +138,18 @@ async function health() {
   healthCache = { checkedAt: Date.now(), cli, config: !!c && cli, configError, login: 'unknown', loginNote: 'CLI 未提供只读登录态检查；配置有效不代表登录成功。', local };
   return { ok: true, ...healthCache };
 }
-function bind(p) {
-  const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL), '--permission', String(p.permissionMode || p.permission || lib.DEFAULT_PERMISSION)];
-  if (p.effort) args.push('--effort', String(p.effort));
-  if (p.sessionId) { validateSessionDirectory(currentSession(p.sessionId)); args.push('--session', String(p.sessionId)); }
-  if (yes(p.forceResume)) args.push('--force-resume');
-  const result = runCommand(args), session = currentSession(result.binding.sessionId), summary = summarizeSession(session, config());
-  const b = result.binding;
-  // 思考档位只在模型支持且确实有生效值时才输出，避免多出空行
-  const effortLine = result.effort ? `思考档位：${result.effort}` : '';
-  const message = normalizeMessage(['/kimi [表单已选] [控制台已同步]', `项目：${b.projectName}`, `路径：${b.workspace}`, `模型：${b.model}（${result.model.kind}）`, `权限：${b.permissionMode}`, effortLine, `会话ID：${b.sessionId || '新开独立会话'}`, '模式：kimi', yes(p.forceResume) && b.sessionId ? '强制续聊：是' : '', ...result.notices, ...result.warnings, '[最近历史对话上下文]', summary.text].filter(Boolean).join('\n'));
-  return { ...result, summary, message };
-}
-function handoff(p) {
-  const id = convId(p), state = lib.readStatus(), binding = lib.getConversation(state, id), dir = workspace({ workspace: p.workspace || binding?.workspace });
-  const session = currentSession(Object.hasOwn(p, 'sessionId') ? p.sessionId : binding?.sessionId);
-  validateSessionDirectory(session);
-  if (session && !lib.sameDir(session.workDir || session.projectWorkDir, dir)) throw new Error('会话与工作区不一致');
-  const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config());
-  lib.updateStatus((s) => lib.clearConversation(s, id));
-  return { ok: true, packet, message: packet.text };
-}
+function bind(p) { return history('bind', p); }
+function handoff(p) { return history('handoff', p); }
 function stop(p) {
-  const dir = workspace(p), id = String(p.runId || ''), wanted = requestedConvId(p);
+  const dir = effectiveWorkspace(p), id = String(p.runId || ''), wanted = requestedConvId(p);
   const candidates = lib.activeRuns(lib.readStatus()).filter((r) => lib.sameDir(r.workspace, dir)).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   if (id) {
     const exact = candidates.find((r) => r.runId === id);
-    if (exact && !belongsToConv(exact, wanted)) throw new Error('该任务属于其他对话，无法在当前对话停止；请到发起它的那条对话里停止，或改用终端 stop 命令。');
+    if (exact && !lib.belongsToConv(exact, wanted)) throw new Error('该任务属于其他对话，无法在当前对话停止；请到发起它的那条对话里停止，或改用终端 stop 命令。');
     if (!exact) return { ok: true, stopped: [], message: '没有正在运行的 Kimi 任务' };
     return runCommand(['stop', '--run-id', exact.runId]);
   }
-  const target = candidates.find((r) => belongsToConv(r, wanted));
+  const target = candidates.find((r) => lib.belongsToConv(r, wanted));
   if (!target) return { ok: true, stopped: [], message: '没有正在运行的 Kimi 任务' };
   return runCommand(['stop', '--run-id', target.runId]);
 }
@@ -172,39 +164,18 @@ const UNTRACKED_READ_BUDGET = 32 * 1024;
 /** 最多为多少个文件单独取补丁；超出的文件仍然统计行数，只是不带正文。 */
 const DIFF_MAX_PATCH_FILES = 80;
 
-/** git 在路径含特殊字符时会加引号并转义，这里还原成真实路径。 */
-function unquoteGitPath(text) {
-  const value = String(text || '');
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) return value.slice(1, -1).replace(/\\(.)/g, '$1');
-  return value;
-}
-
-/** `--numstat` 的路径列可能是纯路径、`old => new` 或 `pre{old => new}post`，全部展开成候选路径。 */
-function numstatPaths(raw) {
-  const brace = /^(.*?)\{(.*?) => (.*?)\}(.*)$/.exec(raw);
-  if (brace) {
-    const [, head, from, to, tail] = brace;
-    return from ? [`${head}${from}${tail}`, `${head}${to}${tail}`] : [`${head}${to}${tail}`];
-  }
-  const arrow = raw.indexOf(' => ');
-  if (arrow > -1) return [raw.slice(0, arrow), raw.slice(arrow + 4)];
-  return [raw];
-}
-
+/** -z 使用真实文件名。重命名记录的第三列为空，后面依次是旧路径、新路径。 */
 function numstatMap(dir, base) {
   const map = new Map();
-  const text = lib.gitCapture(dir, ['diff', '--numstat', ...base, '--', '.']);
-  for (const line of String(text || '').split('\n')) {
-    if (!line.trim()) continue;
-    const [addedRaw, deletedRaw, ...rest] = line.split('\t');
-    const raw = rest.join('\t');
-    if (!raw) continue;
-    const binary = addedRaw === '-' || deletedRaw === '-';
-    const entry = { added: binary ? 0 : Number(addedRaw) || 0, deleted: binary ? 0 : Number(deletedRaw) || 0, binary };
-    for (const candidate of numstatPaths(raw)) {
-      const key = unquoteGitPath(candidate);
-      if (key && !map.has(key)) map.set(key, entry);
-    }
+  const text = lib.gitCapture(dir, ['diff', '--relative', '--numstat', '-z', ...base, '--', '.']);
+  const fields = (text || '').split('\0');
+  for (let i = 0; i < fields.length; i++) {
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(fields[i]);
+    if (!match) continue;
+    const [, added, deleted, raw] = match;
+    if (!raw) i += 2;
+    const name = raw || fields[i];
+    if (name) map.set(name, { added: Number(added) || 0, deleted: Number(deleted) || 0, binary: added === '-' || deleted === '-' });
   }
   return map;
 }
@@ -214,7 +185,7 @@ function untrackedPreview(dir, filePath) {
   let handle;
   try {
     const full = path.join(dir, filePath);
-    const stat = fs.statSync(full);
+    const stat = fs.lstatSync(full);
     if (!stat.isFile()) return { binary: false, added: 0, deleted: 0, patch: '' };
     handle = fs.openSync(full, 'r');
     const length = Math.min(stat.size, UNTRACKED_READ_BUDGET);
@@ -232,7 +203,7 @@ function untrackedPreview(dir, filePath) {
       ...lines.map((line) => `+${line}`),
       ...(clipped ? ['… 文件过大，仅预览前 32KB'] : []),
     ].join('\n');
-    return { binary: false, added: lines.length, deleted: 0, patch };
+    return { binary: false, added: lines.length, deleted: 0, patch, clipped };
   } catch {
     return { binary: false, added: 0, deleted: 0, patch: '' };
   } finally {
@@ -250,7 +221,7 @@ function statusLetter(code) {
 }
 
 function diff(p) {
-  const dir = workspace(p);
+  const dir = workspace({ workspace: effectiveWorkspace(p) });
   const snapshot = lib.gitSnapshot(dir);
   const empty = { ok: true, ...snapshot, summary: { files: 0, added: 0, deleted: 0 }, files: [], truncated: false };
   if (!snapshot.isRepo) return empty;
@@ -273,44 +244,30 @@ function diff(p) {
         const preview = untrackedPreview(dir, filePath);
         file.binary = preview.binary;
         file.added = preview.added;
+        if (preview.clipped) file.partial = true;
         file.deleted = 0;
         patch = preview.patch;
       } else {
-        patch = lib.gitCapture(dir, ['diff', ...base, '--', filePath]) || '';
+        const paths = entry.oldPath ? [entry.oldPath, filePath] : [filePath];
+        patch = lib.gitCapture(dir, ['--literal-pathspecs', 'diff', '--relative', ...base, '--', ...paths]) || '';
         if (patch.startsWith('Binary files') || patch.startsWith('GIT binary patch')) file.binary = true;
       }
       patched += 1;
-      if (patch.length <= remaining) { file.patch = patch; remaining -= patch.length; }
+      const bytes = Buffer.byteLength(patch);
+      if (bytes <= remaining) { file.patch = patch; remaining -= bytes; }
       else if (patch.length) truncated = true;
     } else {
       truncated = true;
+      if (untracked) file.partial = true;
     }
     files.push(file);
   }
   const summary = files.reduce((acc, file) => ({ files: acc.files + 1, added: acc.added + file.added, deleted: acc.deleted + file.deleted }), { files: 0, added: 0, deleted: 0 });
-  return { ok: true, ...snapshot, summary, files, truncated };
+  return { ok: true, ...snapshot, summary, files, truncated, partial: files.some((f) => f.partial) };
 }
 
 /** 历史会话预览：只读最近几轮问答与工具调用，供控制台「预览」与当前对话记录使用。 */
-function sessionPreview(p) {
-  const id = String(p.id || '').trim();
-  // 严格校验会话 ID：findSessionDir 会把 ID 拼进路径，非法值一律拒绝，防目录穿越
-  if (!lib.isValidSessionId(id)) throw new Error('会话 ID 不合法');
-  const session = lib.findSession(id, { timeoutMs: 3000 });
-  if (!session) throw new Error('找不到所选历史会话');
-  const sessionDir = session.sessionDir || lib.findSessionDir(id);
-  const requested = Number.parseInt(String(p.turns ?? ''), 10);
-  const maxTurns = Math.min(12, Math.max(1, Number.isFinite(requested) ? requested : 6));
-  return {
-    ok: true,
-    id,
-    title: session.title || '',
-    workDir: session.workDir || session.projectWorkDir || '',
-    updatedAt: session.updatedAt || null,
-    lastModel: lib.resolveSessionModel(sessionDir, config()),
-    turns: lib.readWireTurns(sessionDir, { maxTurns, maxChars: 1200 }),
-  };
-}
+function sessionPreview(p) { return history('preview', p); }
 
 // ---------------------------------------------------------------------------
 // 版本更新：静默检查（24 小时缓存）+ 手动强刷 + 脱离进程组的一键升级
@@ -320,30 +277,25 @@ function currentPluginVersion() {
   return updateCheck.readPluginManifest()?.version || '';
 }
 
-/** 仍在运行中的 Kimi 任务（先收口「监督进程已退出」的遗留任务，避免误判成忙）。 */
-function busyKimiRuns() {
-  let state = lib.readStatus();
-  if (lib.activeRuns(state).some((r) => { const pid = r.supervisorPid || r.pid; return !pid || !lib.isPidAlive(pid); })) {
-    lib.reconcileRuns();
-    state = lib.readStatus();
-  }
-  return lib.activeRuns(state).filter((r) => { const pid = r.supervisorPid || r.pid; return !pid || lib.isPidAlive(pid); });
-}
-
 // 后台自动检查走缓存、失败静默；用户点版本号时带 force=1 强刷
 async function update(p) {
   const result = await updateCheck.checkForUpdate({ force: yes(p.force) });
   return { ok: true, ...result, updateState: updatePlugin.collapseStaleStatus() };
 }
 
-async function updateStart(p) {
-  const busy = busyKimiRuns();
+function assertNoRunningTasks() {
+  // 即便监督进程已退出，独立运行的 Kimi 仍需等待。
+  const busy = lib.activeRuns(reconciledStatus());
   if (busy.length) {
     const error = new Error('当前有 Kimi 任务正在运行，请等待完成或停止后再升级');
     error.status = 409;
     error.data = { busy: busy.map((r) => ({ runId: r.runId, workspace: r.workspace })) };
     throw error;
   }
+}
+
+async function updateStart(p) {
+  assertNoRunningTasks();
   const running = updatePlugin.collapseStaleStatus();
   if (updatePlugin.isUpdateRunning(running)) return { ok: true, alreadyRunning: true, state: running };
 
@@ -362,13 +314,21 @@ async function updateStart(p) {
   // 脱离当前进程组：侧车重启或面板关闭都不会打断升级；升级脚本自己写状态文件
   const args = [updater, '--target', target, '--url', downloadUrl];
   if (sha256Url) args.push('--sha256', sha256Url);
-  const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', env: process.env });
-  child.unref();
-  const state = updatePlugin.patchUpdateStatus({
-    status: 'running', stage: 'preparing', message: '正在启动升级进程…', fromVersion: check.currentVersion,
-    targetVersion: target, pid: child.pid, startedAt: Date.now(), finishedAt: null, error: '',
+  // 在线检查期间可能又开始了任务或升级。多个面板共用同一把短锁，只启动一次。
+  assertNoRunningTasks();
+  return lib.withFileLock(updatePlugin.updateStatusFile() + '.lock', () => {
+    const latest = updatePlugin.collapseStaleStatus();
+    if (updatePlugin.isUpdateRunning(latest)) return { ok: true, alreadyRunning: true, state: latest };
+    const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', env: process.env });
+    child.once('error', (error) => console.error('[kimi-console] 升级进程启动失败', error.message));
+    if (!child.pid) throw new Error('升级进程启动失败，请稍后重试');
+    child.unref();
+    const state = updatePlugin.writeUpdateStatus({
+      status: 'running', stage: 'preparing', message: '正在启动升级进程…', fromVersion: check.currentVersion,
+      targetVersion: target, pid: child.pid, startedAt: Date.now(),
+    });
+    return { ok: true, state };
   });
-  return { ok: true, state };
 }
 
 function updateStatus() {

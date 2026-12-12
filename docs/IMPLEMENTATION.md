@@ -1,4 +1,4 @@
-# kimi-collaborator 实现方案与逻辑路径（v0.1.2）
+# kimi-collaborator 实现方案与逻辑路径（当前源码）
 
 ## 1. 结论先行
 
@@ -18,7 +18,7 @@
 | 脚本 | `skills/kimi/scripts/*.mjs` | 派活、状态、会话读取、更新、遥测钩子 |
 | 侧车 | `sidecars/kimi-console/` | 右侧控制台：一个本地 HTTP 服务加网页 |
 
-另有 `hooks.json`（注册一个钩子）、`scripts/doctor.sh`（只读体检）、`scripts/install.sh`（校验、安装、启用）、`tests/`（4 个测试文件）。
+另有 `hooks.json`（注册一个钩子）、`scripts/`（体检、安装准备与校验）和 `tests/`（回归测试）。
 
 ## 2. 总体架构
 
@@ -50,19 +50,21 @@ hooks.json                       只注册 PreInvocation 钩子（超时 5 秒�
 rules/AGENTS.md                  /kimi 触发、单会话锁定、三种响应分支
 skills/kimi/SKILL.md             阶段 0 绑定 → 1 把关 → 2 派活 → 3 复核
 skills/kimi/scripts/
-  kimi-lib.mjs      (2300 行)    公共库
-  run-kimi.mjs      (1168 行)    派活脚本：run / status / stop / bind / show-session
-  update-check.mjs  (374 行)     版本检查
-  update-plugin.mjs (422 行)     就地升级
-  telemetry-hook.mjs (196 行)    任务完成播报钩子
+  kimi-lib.mjs                   公共库
+  run-kimi.mjs                   派活脚本：run / status / stop / bind / show-session
+  update-check.mjs               版本检查
+  update-plugin.mjs              就地升级
+  telemetry-hook.mjs             任务完成播报钩子
 sidecars/kimi-console/
   sidecar.json                   声明：node server.mjs，界面挂右侧面板
-  server.mjs        (421 行)     HTTP 服务与 /api/* 路由
+  server.mjs                     HTTP 服务与 /api/* 路由
+  history-worker.mjs             历史查询、预览、绑定、交接
   index.html / console.css / console.js   前端三件套，由 server 内联成单页
   handoff.mjs                    「仅用 Antigravity」交接文本
 scripts/doctor.sh                只读体检
-scripts/install.sh               validate --strict → install → enable
-tests/                           node --test，60 个用例
+scripts/install.sh               准备 → 严格校验 → 安装 → 核对并复验 → 启用
+scripts/prepare-install.mjs      生成本机命令路径并核对安装文件
+tests/                           node --test 回归测试
 ```
 
 `kimi-lib.mjs` 的主要能力：
@@ -75,7 +77,7 @@ tests/                           node --test，60 个用例
 6. 解读 Kimi 的 `stream-json` 事件，维护进度步骤、日志、拦截、API 错误。
 7. Git 快照、改动文件比对。
 8. 收口遗留任务（`reconcileRuns`）。
-9. 安全改写 `config.toml` 的 `[thinking].effort`。
+9. 根据 CLI 版本、服务商类型、全局思考设置和会话记录，判断能否独立指定任务档位。
 
 ## 4. 状态文件结构
 
@@ -84,7 +86,7 @@ tests/                           node --test，60 个用例
 | 字段 | 内容 |
 | --- | --- |
 | `workspaceDefaults` | 按工作区记住的模型、权限档位、思考档位（项目记忆） |
-| `conversations` | 按 `conv-<对话ID>` 存的绑定：工作区、模型、权限、档位、会话 ID |
+| `conversations` | 按 `conv-<对话ID>` 存工作区、模型、权限、档位、会话 ID、绑定修订号及可选的单次续聊确认 |
 | `runs` | 最近最多 30 个任务的完整记录（状态、步骤、日志、git、耗时等） |
 | `activeRun` / `lastRun` | 当前任务 / 最近一次任务 |
 | `cliCapabilities` | 探测到的 Kimi CLI 能力（是否支持 `-p` 加 `--yolo`） |
@@ -148,12 +150,12 @@ flowchart TD
     F --> G[7 会话：--session 或绑定会话，做跨模型防串台]
     G --> H[8 并发检测：同工作区含上下级目录有 Kimi 进程则 CONCURRENT_KIMI]
     H --> I[9 Git 基线：git status + 脏文件指纹]
-    I --> J[10 把档位写进 config.toml 的 thinking.effort]
-    J --> K[11 加锁登记任务 starting，再核对一次并发]
+    I --> J[10 加锁复核并发，登记任务 starting]
+    J --> K[11 准备子进程环境，锁内复核停止请求和续聊确认]
     K --> L[12 spawn kimi 独立进程组，输出写日志文件]
     L --> M[13 每 250ms 跟踪日志，400ms 节流落盘进度]
     M --> N[14 收口：退出码、耗时、git status、diff --stat、改动文件]
-    N --> O[15 写回任务记录、项目记忆、对话绑定，输出 JSON]
+    N --> O[15 记录结果，保留任务期间用户新选的配置，输出 JSON]
 ```
 
 实际启动的命令：
@@ -167,9 +169,10 @@ kimi [-S <sessionId>] -m <alias> [--yolo|--auto] -p "<prompt>" --output-format s
 - **永远显式传 `-m`**：不依赖本机的 `default_model`。
 - **权限适配**：启动前实测当前 CLI 的 `-p` 模式是否接受 `--yolo`/`--auto`（Kimi CLI 2.9.0 不支持 `--yolo`）。不支持时，控制台隐藏权限选择器，一律按 `auto`。显式要求 `yolo` 会被 `PERMISSION_UNSUPPORTED` 拦住，要先征得用户同意，再加 `--allow-auto`。
 - **输出写文件而不是管道**：Kimi 用 `detached: true` 在独立进程组里跑，stdout/stderr 直接写日志文件。监督脚本被杀（比如 AGY 取消了等待）时，Kimi 仍会跑完。之后下一次 `status`/`run`/`stop` 调用会按日志把结果补采为 `done`。
-- **防串台**：目标模型和会话上次用的模型不一致（尤其云端与本地之间切换）时，自动新开会话并在 `notices` 里说明；只有加 `--force-resume` 才强行续聊。
+- **思考档位**按显式参数、绑定、项目记忆的顺序选择。仅向子进程设置 `KIMI_MODEL_THINKING_EFFORT`，清除从父进程继承的同名变量。`--effort default` 清除已记住的档位。若环境无法覆盖，继承值会被忽略并提示，显式选择的有效档位会触发 `EFFORT_ISOLATION_UNSUPPORTED`。
+- **跨模型续聊**默认新开会话。`bind --force-resume` 仅在模型不一致时保存一次确认，限定对话、工作区、会话和目标模型。下一次匹配的派活在锁内复核，成功创建子进程才消费确认。启动前被拦截可重试，重新绑定或解除绑定会使原确认失效。`run --force-resume` 仍可单次明确指定。
 - **并发双重检测**：派活前用进程扫描检测一次，登记任务时在文件锁内再核对一次，避免两个派活同时通过。
-- **中断与超时**：`stop` 先 SIGTERM，3 秒不退再 SIGKILL；`--timeout` 到点走同样的停止路径，状态记为 `timeout`。
+- **中断与超时**。`stop` 至少需要一个有效范围，多个范围取交集，`--all` 须单独使用。先发 SIGTERM，3 秒未退出再发 SIGKILL。`--timeout` 到点后走同样的停止路径，状态记为 `timeout`。
 - **进度解读**：`applyStreamEvent` 把 Kimi 的 stream-json 事件转成步骤、工具调用数、最终回复、被权限策略拦截的记录和 API 错误。
 
 退出码：`0` 成功，`1` Kimi 运行失败/中断/超时，`2` 参数错误，`3` 派活前被拦截，`4` 内部错误。stdout 恒为一个 JSON。
@@ -209,26 +212,26 @@ API 路由：
 | 路由 | 作用 |
 | --- | --- |
 | `GET /api/options` | 模型分组、默认值、权限选项 |
-| `GET /api/sessions` | 历史会话列表（当前项目优先、可搜索、可看全部） |
+| `GET /api/sessions` | 当前项目优先，支持搜索、查看全部和 `limit` / `offset` 分页。省略 `limit` 兼容原有完整列表 |
 | `GET /api/session-preview` | 只读预览最近几轮问答（校验会话 ID 防目录穿越） |
 | `GET /api/status` | 对话绑定、项目记忆、运行中任务；按 convId 隔离，不会看到别的对话的任务 |
-| `GET /api/diff` | 文件级增删行数加 unified diff（总预算 128KB，最多 80 个文件取补丁，未跟踪文件读前 32KB 生成预览） |
+| `GET /api/diff` | 当前工作区未提交改动的文件级增删行数和 unified diff（总预算 128KB，最多 80 个文件取补丁，未跟踪文件读前 32KB 生成预览） |
 | `GET /api/health` | `kimi doctor config` 与本地 `8001` 端点探测 |
 | `POST /api/bind` | 见路径 A |
-| `POST /api/stop` | 只停本对话的任务；停别的对话的任务会被拒绝 |
+| `POST /api/stop` | 按工作区、对话和任务 ID 定位，兼容同目录无对话 ID 的终端任务 |
 | `POST /api/handoff` | 生成交接文本并解除绑定（见 5.6） |
 | `GET /api/update`、`POST /api/update/start`、`GET /api/update/status` | 版本检查与升级（见 5.7） |
 
-前端 `console.js` 约 1300 行，三个标签页：配置与会话、任务与对话、改动 Diff。前端轮询 `/api/status` 刷新进度，用 `convId` 作为作用域。
+前端轮询 `/api/status` 时始终传入宿主目录。服务端优先采用本对话已绑定的工作区，并分别返回 `hostWorkspace` 和 `workspace`。任务、历史、停止和 Diff 跟随生效目录。尚未提交的历史选择只影响下一次绑定或交接的目标。解除绑定后恢复宿主目录。
 
-侧车本身不执行业务逻辑：`bind`/`stop` 都是用 `spawnSync` 调 `run-kimi.mjs`，保证脚本行为与命令行一致。
+`history-worker.mjs` 在工作线程中处理列表、预览、绑定和交接，读取历史期间仍可查询任务状态。控制台每页取 30 条，优先保留已选会话。列表快照最多复用 30 秒，索引变化或手动刷新会重新读取。最近使用的 512 条摘要和模型信息按会话文件与配置文件签名失效。绑定和停止复用 `run-kimi.mjs` 的命令行实现。
 
 ### 5.6 路径 F：「仅用 Antigravity」交接
 
-1. `handoff.mjs` 的 `buildHandoff` 读当前绑定会话最近 4 轮问答、上次模型，加当前 `git status` 改动文件清单。
+1. `handoff.mjs` 的 `buildHandoff` 读选定会话最近 4 轮问答、上次模型，加当前 `git status` 改动文件清单。
 2. 拼成一段「请接手以下 Kimi 会话，后续不再调用 Kimi」的文本。
-3. `server.mjs` 的 `handoff()` 调用 `clearConversation` 删掉对话绑定。
-4. 文本发给 AGY，AGY 此后自己处理，不再调 Kimi。
+3. 工作线程生成交接内容后，在锁内复核绑定修订号，再调用 `clearConversation` 解除绑定。若期间重新绑定，返回 HTTP 409 并保留新绑定。已绑定的目录被移走时也可退出协同。
+4. 控制台将文本发给 AGY。消息发送失败时显示已解除绑定的提示，并提供可手动复制的交接原文。
 
 命令行等价：`run-kimi.mjs bind --conv-id conv-<ID> --clear`。AGY 必须在命令返回 `ok: true` 后才告诉用户已退出。
 
@@ -236,7 +239,7 @@ API 路由：
 
 检查（`update-check.mjs`）：
 
-- 默认查 GitHub `JUNX7764/Antigravity-GLM-KIMI` 的 Releases，没有再退回 Tags。
+- 并行检查 GitHub `JUNX7764/Antigravity-GLM-KIMI` 的 Releases 和 Tags，选较新的稳定版。同版本优先用 Release。
 - 用 semver 比较，只认稳定版；结果缓存 24 小时；失败静默。
 - 前端平时只在版本号按钮右上角挂 6px 小点；点版本号才强制刷新。
 
@@ -253,20 +256,20 @@ flowchart TD
     E --> F[下载 tar.gz]
     F --> G[有 SHA256 文件则强制校验]
     G --> H[解压，校验 plugin.json 名称与版本一致]
-    H --> I[agy plugin validate --strict]
+    H --> I[生成本机安装副本并严格校验]
     I --> J[备份旧插件目录]
-    J --> K[agy plugin install + enable]
+    J --> K[安装、逐文件核对、严格复验并启用]
     K --> L[清缓存，状态 done]
     K -. 失败 .-> R[回滚旧插件，状态 failed]
 ```
 
-前端轮询 `/api/update/status`，展示 准备 → 下载 → 校验 → 安装 四个阶段。
+前端轮询 `/api/update/status`，在启用完成后显示成功。备份中断时保留原安装目录。回滚失败时保留旧插件备份，并在错误消息中显示恢复路径。
 
 ## 6. 安装与体检
 
 - `scripts/doctor.sh`：只读，不安装不改配置。检查脚本语法、Node 版本、`kimi` 与 `agy` 是否在 PATH、`kimi doctor config`、`config.toml` 模型、本地端点（默认 `http://127.0.0.1:8001/v1/models`，可用 `KIMI_LOCAL_ENDPOINT` 改）。有 FAIL 退出码为 1。
-- `scripts/install.sh`：`agy plugin validate --strict` → `agy plugin install` → `agy plugin enable kimi-collaborator`。
-- 已知问题：记忆里记录过 doctor 对已安装插件同时报「同名冲突」和「尚未安装」的误报，结论不能代表真实安装状态。
+- `scripts/install.sh` 与新版升级器共用 `prepare-install.mjs`。在临时副本中为规则和技能生成本机绝对路径，排除 `.git`、`.tmp` 和依赖目录。先运行 `agy plugin validate --strict`，安装后比对清单和文件内容，再复验并启用。源码和下载归档保持原样。
+- 体检使用 `agy plugin list --json` 核对安装状态，无法解析清单时提示无法确认。
 
 ## 7. 安全与可靠性设计汇总
 
@@ -276,8 +279,8 @@ flowchart TD
 | 会话串台 | 模型一致性校验，不一致自动新开会话 |
 | 等待被取消 | Kimi 独立进程组、日志落文件、事后补采 |
 | 状态文件损坏 | 临时文件加 rename 原子写，文件锁，权限 0600 |
-| 改 `config.toml` | 只改 `[thinking].effort` 一行，其余逐字保留，带锁 |
-| 多对话互相干扰 | 任务按 convId 隔离，停止只作用于本对话 |
+| 不同项目争用档位配置 | 全局 `config.toml` 只读，单独向每个任务传递档位 |
+| 多对话互相干扰 | 按对话隔离任务，控制台核对目录和归属后按任务 ID 停止 |
 | 升级风险 | 域名白名单、SHA256、清单校验、`validate --strict`、失败回滚、有任务时拒绝 |
 | 会话 ID 路径穿越 | `isValidSessionId` 严格校验 |
 | 钩子出错 | 一律输出 `{}`，不阻断对话 |
@@ -287,18 +290,21 @@ flowchart TD
 
 - 裸 `/kimi` 仍无法让右侧面板自动展开，需要用户点胶囊。
 - Kimi CLI 2.9.0 的 `-p` 模式不支持 `--yolo`，权限实际只有 `auto`。
+- 任务级档位覆盖要求 Kimi CLI 2.9.0 及以上、`type = "kimi"`、模型声明可选档位且已开启思考。通用 OpenAI 兼容线路沿用原设置。历史会话明确关闭思考时无法覆盖，缺少记录时仅能提示无法确认。
+- 旧版升级器不会渲染绝对命令路径。首次升级后可按说明使用相对路径，运行新版安装脚本或再用新版升级器后生成本机路径。
 - CLI 没有只读的登录态检查，健康检查里 `login` 恒为 `unknown`。
 - 浏览器回归用例需要设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，否则自动跳过。
 
 ## 9. 测试
 
-`node --test tests/*.test.mjs`，共 60 个用例：
+运行 `node --test tests/*.test.mjs`。
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `kimi-lib.test.mjs` | TOML 解析、状态文件、会话读取、档位写回 |
-| `kimi-run.test.mjs` | 派活流程、拦截、退出码 |
-| `kimi-console.test.mjs` | 侧车 API、diff、前端（浏览器用例可跳过） |
+| `kimi-lib.test.mjs` | TOML 解析、状态文件、会话读取、档位校验 |
+| `kimi-run.test.mjs` | 派活、并行档位、单次续聊确认、停止范围、退出码 |
+| `kimi-console.test.mjs` | 侧车 API、跨目录绑定、分页缓存、Diff、浏览器交互 |
+| `kimi-install.test.mjs` | 本机路径渲染、安装副本和文件一致性校验 |
 | `kimi-update.test.mjs` | 版本比较、白名单、校验、回滚 |
 
 ## 10. 调试环境变量

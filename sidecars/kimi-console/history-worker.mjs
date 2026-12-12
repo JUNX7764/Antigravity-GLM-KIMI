@@ -1,0 +1,139 @@
+// All synchronous CLI and wire history reads live off the HTTP event loop.
+import fs from 'node:fs';
+import path from 'node:path';
+import { parentPort } from 'node:worker_threads';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
+import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
+
+const metadata = new Map();
+const MAX_METADATA = 512;
+let snapshot = null, workerCapabilities = null;
+function signature(file) {
+  try { const s = fs.statSync(file, { bigint: true }); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; } catch { return '-'; }
+}
+function cachedMetadata(session, config, configSig, needModel = true, version = null) {
+  const dir = session.sessionDir || lib.findSessionDir(session.id);
+  const wire = dir && path.join(dir, 'agents', 'main', 'wire.jsonl');
+  const key = `${dir || ''}\0${signature(wire)}\0${configSig}\0${version || ''}\0${!!session.title}\0${!!session.lastPrompt}`;
+  const hit = metadata.get(session.id);
+  const value = hit?.key === key ? hit.value : { summary: !session.title && !session.lastPrompt ? lib.readFirstUserPrompt(dir) : '' };
+  if (needModel && !Object.hasOwn(value, 'lastModel')) {
+    value.lastModel = lib.resolveSessionModel(dir, config);
+    const eligible = config.models.find((model) => model.supportEfforts?.length && !lib.effortIsolationReason({ config, model, version }));
+    value.effortSessionReason = eligible ? lib.effortIsolationReason({ config, model: eligible, version, sessionDir: dir }) : null;
+  }
+  metadata.delete(session.id); metadata.set(session.id, { key, value });
+  while (metadata.size > MAX_METADATA) metadata.delete(metadata.keys().next().value);
+  return value;
+}
+function exists(dir) { try { return !!dir && fs.statSync(dir).isDirectory(); } catch { return false; } }
+function list(p) {
+  const dir = lib.normalizeWorkspace(p.workspace || process.cwd());
+  if (!exists(dir)) throw new Error('工作区目录不存在');
+  const config = lib.parseKimiConfig(), configSig = signature(config.configPath);
+  const binSig = lib.kimiBinSignature();
+  if (!p.cliVersion && workerCapabilities?.binSignature !== binSig) workerCapabilities = lib.getCliCapabilities({ timeoutMs: 5000 });
+  p = { ...p, cliVersion: p.cliVersion || workerCapabilities?.kimiVersion || null };
+  const paths = lib.paths();
+  const listSig = `${signature(paths.sessionIndex)}:${signature(paths.sessionsDir)}`;
+  // A bounded snapshot lets subsequent pages reuse the same CLI listing. The index
+  // invalidates immediately; CLI-only changes appear when the snapshot expires.
+  if (!snapshot || snapshot.sig !== listSig || Date.now() - snapshot.at > 30000 || p.refresh === '1') {
+    snapshot = { ...lib.listKimiSessions({ all: true, limit: 0, timeoutMs: 4000 }), sig: listSig, at: Date.now() };
+  }
+  const query = String(p.q || '').trim().toLowerCase();
+  const all = p.all === true || p.all === 'true' || p.all === '1';
+  let items = snapshot.sessions.filter((s) => {
+    const w = s.workDir || s.projectWorkDir;
+    if (w && /(?:^|[\\/])scratch\.tmp(?:[\\/]|$)/.test(w) && !exists(w)) return false;
+    return all || (!!w && lib.sameDir(w, dir));
+  });
+  if (query) items = items.filter((s) => {
+    const w = s.workDir || s.projectWorkDir;
+    if ([s.title, s.lastPrompt, s.id, w].some((x) => String(x || '').toLowerCase().includes(query))) return true;
+    return !s.title && !s.lastPrompt && cachedMetadata(s, config, configSig, false, p.cliVersion).summary.toLowerCase().includes(query);
+  });
+  items.sort((a, b) => Number(lib.sameDir(b.workDir || b.projectWorkDir || '', dir)) - Number(lib.sameDir(a.workDir || a.projectWorkDir || '', dir)) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  const total = items.length;
+  const paged = p.limit !== undefined;
+  const limit = Math.min(100, Math.max(1, Number.parseInt(p.limit, 10) || 30));
+  const offset = Math.max(0, Number.parseInt(p.offset, 10) || 0);
+  const page = paged ? items.slice(offset, offset + limit) : items;
+  const included = !query && p.include ? items.find((s) => s.id === p.include) : null;
+  if (included && !page.some((s) => s.id === included.id)) page.unshift(included);
+  const sessions = page.map((s) => {
+    const w = s.workDir || s.projectWorkDir;
+    const { summary, lastModel, effortSessionReason } = cachedMetadata(s, config, configSig, true, p.cliVersion);
+    return { ...s, ...(summary ? { lastPrompt: summary, summaryFromWire: true } : {}), isCurrentProject: !!w && lib.sameDir(w, dir), workDirExists: exists(w), lastModel, effortSessionReason };
+  });
+  return { ok: true, sessions, source: snapshot.source, ...(paged ? { total, offset, hasMore: offset + limit < total } : {}) };
+}
+function preview(p) {
+  const id = String(p.id || '').trim();
+  if (!lib.isValidSessionId(id)) throw new Error('会话 ID 不合法');
+  const session = lib.findSession(id, { timeoutMs: 3000 });
+  if (!session) throw new Error('找不到所选历史会话');
+  const dir = session.sessionDir || lib.findSessionDir(id);
+  const requested = Number.parseInt(String(p.turns ?? ''), 10);
+  const maxTurns = Math.min(12, Math.max(1, Number.isFinite(requested) ? requested : 6));
+  return { ok: true, id, title: session.title || '', workDir: session.workDir || session.projectWorkDir || '', updatedAt: session.updatedAt || null, lastModel: lib.resolveSessionModel(dir, lib.parseKimiConfig()), turns: lib.readWireTurns(dir, { maxTurns, maxChars: 1200 }) };
+}
+
+const runner = fileURLToPath(new URL('../../skills/kimi/scripts/run-kimi.mjs', import.meta.url));
+const config = () => lib.parseKimiConfig();
+const yes = (v) => v === true || v === 'true' || v === '1';
+function workspace(p) { const dir = lib.normalizeWorkspace(p.workspace || process.cwd()); if (!exists(dir)) throw new Error('工作区目录不存在'); return dir; }
+function convId(p) { const id = lib.normalizeConvId(p.convId || p.conversationId || p.conv); if (!id) throw new Error('缺少当前对话 ID'); return id; }
+function currentSession(id) { if (!id) return null; const session = lib.findSession(id, { timeoutMs: 3000 }); if (!session) throw new Error('找不到所选历史会话'); return session; }
+function validateSessionDirectory(session) { if (session && !exists(session.workDir || session.projectWorkDir)) throw new Error('所选会话的工作目录不存在或不是文件夹，请选择其他会话'); }
+function runCommand(args) {
+  const result = spawnSync(process.execPath, [runner, ...args], { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+  let data; try { data = JSON.parse(result.stdout); } catch { throw new Error(result.error?.message || result.stderr || '派活脚本未返回有效结果'); }
+  if (!data.ok) {
+    const details = data.blocked || (typeof data.error === 'object' && data.error);
+    const error = new Error([details?.message, details?.hint].filter((s) => typeof s === 'string' && s.trim()).join('；') || (typeof data.message === 'string' && data.message) || (typeof data.error === 'string' && data.error) || '操作失败');
+    error.data = data; throw error;
+  }
+  return data;
+}
+function bind(p) {
+  const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL), '--permission', String(p.permissionMode || p.permission || lib.DEFAULT_PERMISSION)];
+  if (p.effort) args.push('--effort', String(p.effort));
+  if (p.sessionId) { validateSessionDirectory(currentSession(p.sessionId)); args.push('--session', String(p.sessionId)); }
+  if (yes(p.forceResume)) args.push('--force-resume');
+  const result = runCommand(args), session = currentSession(result.binding.sessionId), summary = summarizeSession(session, config());
+  const b = result.binding;
+  // 思考档位只在模型支持且确实有生效值时才输出，避免多出空行
+  const effortLine = result.effort ? `思考档位：${result.effort}` : '';
+  const message = normalizeMessage(['/kimi [表单已选] [控制台已同步]', `项目：${b.projectName}`, `路径：${b.workspace}`, `模型：${b.model}（${result.model.kind}）`, `权限：${b.permissionMode}`, effortLine, `会话ID：${b.sessionId || '新开独立会话'}`, '模式：kimi', yes(p.forceResume) && b.sessionId ? '强制续聊：是' : '', ...result.notices, ...result.warnings, '[最近历史对话上下文]', summary.text].filter(Boolean).join('\n'));
+  return { ...result, summary, message };
+}
+function handoff(p) {
+  const id = convId(p), state = lib.readStatus(), binding = lib.getConversation(state, id);
+  const requested = Object.hasOwn(p, 'sessionId') ? p.sessionId : binding?.sessionId;
+  const boundRecovery = !!binding && requested === (binding.sessionId || '') && lib.sameDir(p.workspace || binding.workspace, binding.workspace) && !exists(binding.workspace);
+  const dir = boundRecovery ? lib.normalizeWorkspace(binding.workspace) : workspace({ workspace: p.workspace || binding?.workspace });
+  let session;
+  try { session = currentSession(requested); } catch (error) { if (!boundRecovery) throw error; session = null; }
+  if (!boundRecovery) validateSessionDirectory(session);
+  if (session && !lib.sameDir(session.workDir || session.projectWorkDir, dir)) throw new Error('会话与工作区不一致');
+  const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config());
+  lib.updateStatus((s) => {
+    const now = lib.getConversation(s, id);
+    const unchanged = binding?.revision && now?.revision ? binding.revision === now.revision : JSON.stringify(binding) === JSON.stringify(now);
+    if (!unchanged) { const error = new Error('交接期间绑定已变更，请刷新后重新交接'); error.status = 409; throw error; }
+    lib.clearConversation(s, id);
+  });
+  return { ok: true, packet, message: packet.text };
+}
+
+const handlers = { list, preview, bind, handoff };
+parentPort.on('message', ({ id, type, params }) => {
+  try {
+    if (!Object.hasOwn(handlers, type)) throw new Error('未知的历史会话操作');
+    parentPort.postMessage({ id, result: handlers[type](params) });
+  }
+  catch (error) { parentPort.postMessage({ id, error: error.message, data: error.data, status: error.status }); }
+});

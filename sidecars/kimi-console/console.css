@@ -366,6 +366,7 @@
 
   .card-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--s-2);
@@ -619,6 +620,7 @@
 
   .context-draft {
     display: flex;
+    flex: none;
     align-items: center;
     gap: var(--s-2);
   }
@@ -739,6 +741,15 @@
     cursor: pointer;
   }
 
+  #effort label:first-child:not(:only-child) {
+    flex: 2 1 0;
+  }
+
+  @media (max-width: 360px) {
+    #effort label { padding-inline: 2px; font-size: 0.75rem; }
+    #effort label:first-child:not(:only-child) { flex: 2.3 1 0; }
+  }
+
   .segment label + label {
     border-inline-start: 1px solid var(--c-line);
   }
@@ -798,6 +809,8 @@
     align-items: center;
     gap: var(--s-1);
     min-height: 24px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     padding: 0 var(--s-2);
     background: var(--c-card);
     border: 1px solid var(--c-line);
@@ -1323,6 +1336,26 @@
     font-variant-numeric: tabular-nums;
   }
 
+  @container shell (max-width: 349px) {
+    .topbar-side {
+      gap: var(--s-1);
+    }
+
+    .topbar .btn-quiet, .tab {
+      padding-inline: var(--s-1);
+    }
+
+    .topbar .logo {
+      display: none;
+    }
+  }
+
+  @container shell (min-width: 500px) and (max-width: 599px) {
+    #modelFilter label {
+      padding-inline: var(--s-1);
+    }
+  }
+
   .version-dot {
     position: absolute;
     top: 2px;
@@ -1401,6 +1434,22 @@
     gap: var(--s-2);
     padding: var(--s-3);
     border-block-end: 1px solid var(--c-line);
+  }
+
+  .dialog-head h2 {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  #deliveryText {
+    resize: vertical;
+    color: inherit;
+    background: var(--c-hover);
+    font: inherit;
+    padding: var(--s-2);
+    border: 1px solid var(--c-line);
+    border-radius: var(--r-control);
   }
 
   .dialog-body {

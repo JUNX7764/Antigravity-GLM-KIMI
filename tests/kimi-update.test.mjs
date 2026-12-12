@@ -32,6 +32,10 @@ function buildArchive(version, { name = 'kimi-collaborator', omitManifest = fals
   fs.mkdirSync(inner, { recursive: true });
   if (!omitManifest) fs.writeFileSync(path.join(inner, 'plugin.json'), `${JSON.stringify({ name, version, displayName: '测试包' }, null, 2)}\n`);
   fs.writeFileSync(path.join(inner, 'README.md'), `# v${version}\n`);
+  for (const doc of ['skills/kimi/SKILL.md', 'rules/AGENTS.md']) {
+    fs.mkdirSync(path.dirname(path.join(inner, doc)), { recursive: true });
+    fs.copyFileSync(path.join(root, doc), path.join(inner, doc));
+  }
   const archive = path.join(dir, 'plugin.tar.gz');
   const result = spawnSync('tar', ['-czf', archive, '-C', dir, path.basename(inner)]);
   assert.equal(result.status, 0, String(result.stderr));
@@ -51,7 +55,7 @@ const args = process.argv.slice(2);
 if (process.env.FAKE_AGY_LOG) fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify(args) + '\n');
 const dest = process.env.KIMI_PLUGIN_INSTALL_DIR;
 if (args[0] === 'plugin' && args[1] === 'validate') {
-  if (process.env.FAKE_AGY_FAIL_VALIDATE) { process.stderr.write('validate failed\n'); process.exit(1); }
+  if (process.env.FAKE_AGY_FAIL_VALIDATE || (process.env.FAKE_AGY_FAIL_INSTALLED_VALIDATE && args[3] === dest)) { process.stderr.write('validate failed\n'); process.exit(1); }
   process.exit(0);
 }
 if (args[0] === 'plugin' && args[1] === 'install') {
@@ -65,6 +69,7 @@ if (args[0] === 'plugin' && args[1] === 'install') {
   }
   fs.rmSync(dest, { recursive: true, force: true });
   fs.cpSync(args[2], dest, { recursive: true });
+  if (process.env.FAKE_AGY_CORRUPT) fs.appendFileSync(path.join(dest, 'skills/kimi/SKILL.md'), 'corrupted');
   process.exit(0);
 }
 if (args[0] === 'plugin' && args[1] === 'enable') {
@@ -99,6 +104,7 @@ function testEnv(extra = {}) {
     KIMI_PLUGIN_INSTALL_DIR: installDir,
     KIMI_UPDATE_AGY_BIN: fakeAgy,
     KIMI_UPDATE_REPO: REPO,
+    KIMI_UPDATE_CHECK: '1',
     KIMI_UPDATE_API_BASE: mockBase,
     KIMI_UPDATE_ARCHIVE_BASE: mockBase,
     FAKE_AGY_LOG: agyLog,
@@ -574,9 +580,31 @@ test('runUpdate：完整成功流程（下载 → 校验 → validate → 备份
   assert.ok(fs.existsSync(state.logFile));
   assert.equal(JSON.parse(installMarker()).version, TARGET, '安装目录被换成新版本');
   assert.equal(fs.existsSync(path.join(installDir, 'old-marker.txt')), false);
-  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin enable']);
+  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin validate', 'plugin enable']);
   assert.equal(fs.existsSync(check.updateCacheFile(stateHome)), false, '升级完成后清掉旧更新缓存');
   assert.equal(plugin.readUpdateStatus(stateHome).status, 'done');
+});
+
+test('实际安装文档被更改时拒绝启用并恢复旧插件', async () => {
+  resetState();
+  seedOldInstall();
+  mockState.files.set('/download/tampered.tar.gz', buildArchive(TARGET));
+  const state = await plugin.runUpdate({ env: testEnv({ FAKE_AGY_CORRUPT: '1' }), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/tampered.tar.gz` });
+  assert.equal(state.status, 'failed');
+  assert.match(state.error, /实际安装内容不一致/);
+  assert.ok(fs.existsSync(path.join(installDir, 'old-marker.txt')));
+  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install']);
+});
+
+test('实际安装目录严格校验失败时回滚且不启用', async () => {
+  resetState();
+  seedOldInstall();
+  mockState.files.set('/download/invalid-installed.tar.gz', buildArchive(TARGET));
+  const state = await plugin.runUpdate({ env: testEnv({ FAKE_AGY_FAIL_INSTALLED_VALIDATE: '1' }), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/invalid-installed.tar.gz` });
+  assert.equal(state.status, 'failed');
+  assert.match(state.error, /validate/);
+  assert.ok(fs.existsSync(path.join(installDir, 'old-marker.txt')));
+  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin validate']);
 });
 
 test('runUpdate：agy plugin install 失败时自动回滚旧插件', async () => {
@@ -594,6 +622,51 @@ test('runUpdate：agy plugin install 失败时自动回滚旧插件', async () =
   assert.ok(fs.existsSync(path.join(installDir, 'old-marker.txt')), '旧插件必须被还原');
   assert.equal(JSON.parse(installMarker()).version, CURRENT);
   assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install']);
+});
+
+test('备份复制中断时原安装目录保持完整，不会用半份备份回滚', async () => {
+  resetState();
+  seedOldInstall();
+  mockState.files.set('/download/plugin.tar.gz', buildArchive(TARGET));
+  const original = fs.cpSync;
+  try {
+    fs.cpSync = (source, dest, options) => {
+      if (source !== installDir) return original(source, dest, options);
+      fs.mkdirSync(dest);
+      fs.writeFileSync(path.join(dest, 'partial.txt'), 'partial');
+      throw new Error('模拟备份中断');
+    };
+    const state = await plugin.runUpdate({ env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+    assert.equal(state.status, 'failed');
+    assert.match(state.error, /备份中断/);
+    assert.deepEqual(fs.readdirSync(installDir).sort(), ['old-marker.txt', 'plugin.json']);
+    assert.deepEqual(agyCalls().map((args) => args[1]), ['validate']);
+  } finally {
+    fs.cpSync = original;
+  }
+});
+
+test('回滚失败时保留完整备份并向用户提供恢复路径', async () => {
+  resetState();
+  seedOldInstall();
+  mockState.files.set('/download/plugin.tar.gz', buildArchive(TARGET));
+  const original = fs.cpSync;
+  let backup;
+  try {
+    fs.cpSync = (source, dest, options) => {
+      if (dest === installDir) throw new Error('模拟还原中断');
+      if (source === installDir) backup = dest;
+      return original(source, dest, options);
+    };
+    const state = await plugin.runUpdate({ env: testEnv({ FAKE_AGY_FAIL_ENABLE: '1' }), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+    assert.equal(state.status, 'failed');
+    assert.match(state.error, /回滚失败/);
+    assert.ok(backup && state.error.includes(backup));
+    assert.equal(fs.readFileSync(path.join(backup, 'old-marker.txt'), 'utf8'), 'old plugin\n');
+  } finally {
+    fs.cpSync = original;
+    if (backup) spawnSync('trash', [path.dirname(backup)]);
+  }
 });
 
 test('runUpdate：enable 失败同样回滚；升级前没有安装目录时失败后不留残留', async () => {
@@ -704,6 +777,12 @@ test('/api/update/start：有 Kimi 任务在跑时返回 409；已有升级进�
   assert.match(blocked.data.error, /当前有 Kimi 任务正在运行，请等待完成或停止后再升级/);
   assert.equal(plugin.readUpdateStatus(stateHome).status, 'idle', '被拦截时不能启动升级进程');
 
+  // 监督进程已退出，独立进程组中的任务仍在执行。
+  liveRun.supervisorPid = 999999;
+  fs.writeFileSync(statusFile, JSON.stringify({ runs: { 'run-busy': liveRun }, activeRun: liveRun }));
+  assert.equal((await api('/api/update/start', { targetVersion: TARGET })).status, 409);
+  assert.equal(plugin.readUpdateStatus(stateHome).status, 'idle');
+
   // 任务收掉之后：换一个「已有存活升级进程」的场景
   fs.writeFileSync(statusFile, JSON.stringify({ schemaVersion: 1, updatedAt: Date.now(), workspaceDefaults: {}, conversations: {}, runs: {}, activeRun: null, lastRun: null, cliCapabilities: null }));
   const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
@@ -725,12 +804,13 @@ test('/api/update/start + /api/update/status：脱离进程组启动升级并轮
   mockState.files.set(`/${REPO}/archive/refs/tags/v${TARGET}.tar.gz`, buildArchive(TARGET));
   mockState.releases = [{ tag_name: `v${TARGET}`, body: '一键升级' }];
 
-  const started = await api('/api/update/start', {});
+  const [started, second] = await Promise.all([api('/api/update/start', {}), api('/api/update/start', {})]);
   assert.equal(started.status, 200, JSON.stringify(started.data));
   assert.equal(started.data.ok, true);
   assert.equal(started.data.state.status, 'running');
   assert.equal(started.data.state.targetVersion, TARGET);
   assert.ok(started.data.state.pid > 0);
+  assert.equal(second.data.state.pid, started.data.state.pid, '同时收到两次升级请求也只应启动一个进程');
 
   let state = started.data.state;
   for (let i = 0; i < 200 && state.status === 'running'; i += 1) {
@@ -743,7 +823,7 @@ test('/api/update/start + /api/update/status：脱离进程组启动升级并轮
   assert.equal(state.status, 'done', state.error);
   assert.equal(state.stage, 'done');
   assert.equal(JSON.parse(installMarker()).version, TARGET);
-  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin enable']);
+  assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin validate', 'plugin enable']);
 
   // 目标版本低于当前版本：直接拒绝，不启动进程
   const rejected = await api('/api/update/start', { targetVersion: '0.1.0' });

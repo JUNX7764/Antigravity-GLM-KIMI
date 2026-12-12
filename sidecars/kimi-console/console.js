@@ -3,28 +3,34 @@
 
 const $ = (id) => document.getElementById(id);
 const RICH_SELECT = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('appearance', 'base-select');
-const DOCTOR_COMMAND = 'bash /Users/Chester/.gemini/config/plugins/kimi-collaborator/scripts/doctor.sh';
+const DOCTOR_COMMAND = 'bash "$HOME/.gemini/config/plugins/kimi-collaborator/scripts/doctor.sh"';
 const MAIN_CLOUD_MODEL = 'kimi-code/k3.1-pro';
 const RUN_STATUS_TEXT = { done: '已完成', failed: '执行失败', stopped: '已停止', timeout: '已超时', starting: '启动中', running: '运行中', orphaned: '已结束（未监督）' };
 const TAB_ORDER = ['config', 'task', 'diff'];
 // 思考档位按钮的展示缩写：只改按钮文字，radio.value 始终保持原始档位值，
-// 所以提交给 /api/bind、config.toml 同步与草稿脏态判断都不受影响。
+// 所以提交给 /api/bind 的值和未应用更改的判断都不受影响。
 const EFFORT_LABELS = { medium: 'med' };
 const TAB_IDS = { config: 'tab-config', task: 'tab-task', diff: 'tab-diff' };
 const PANEL_IDS = { config: 'panel-config', task: 'panel-task', diff: 'panel-diff' };
 
 const state = {
   workspace: '',
-  convId: window.sidecar?.conversationId ? 'conv-' + window.sidecar.conversationId : (window.sidecar ? '' : 'conv-standalone-debug'),
+  convId: window.sidecar?.conversationId ? 'conv-' + String(window.sidecar.conversationId).replace(/^conv-/, '') : (window.sidecar ? '' : 'conv-standalone-debug'),
   models: [],
   sessions: [],
+  sessionOffset: 0,
+  sessionHasMore: false,
+  doctorCommand: DOCTOR_COMMAND,
+  effortAvailabilityKey: '',
+  effortDrafts: new Map(),
   knownSessions: new Map(),
   selected: '',
   rejected: '',
-  force: false,
+  submitting: false,
   initialized: false,
   status: null,
-  polling: false,
+  statusRequest: 0,
+  diffRequest: 0,
   modelScope: 'all',
   logScope: 'all',
   diff: null,
@@ -142,11 +148,11 @@ async function api(route, options = {}) {
 }
 
 function query(extra = {}) {
-  return new URLSearchParams({ workspace: state.workspace, convId: state.convId, ...extra }).toString();
+  return new URLSearchParams({ workspace: state.status?.workspace || state.workspace, convId: state.convId, ...extra }).toString();
 }
 
 async function post(route, data) {
-  return api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace: state.workspace, convId: state.convId, ...data }) });
+  return api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace: state.status?.workspace || state.workspace, convId: state.convId, ...data }) });
 }
 
 /* ----------------------------------------------------------------- 标签页 */
@@ -262,9 +268,16 @@ function renderLocalNote() {
 
 /* --------------------------------------------------------------- 思考档位 */
 
+function effortUnavailableReason() {
+  const model = currentModel();
+  return model?.effortUnavailableReason || state.knownSessions.get(state.selected)?.effortSessionReason || '';
+}
+
 function effortOptions() {
   const model = currentModel();
-  return (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
+  if (effortUnavailableReason()) return [];
+  const options = (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
+  return options.length ? ['default', ...options.filter((v) => v !== 'default' && v.toLowerCase() !== 'off')] : [];
 }
 
 function effort() {
@@ -275,15 +288,17 @@ function permission() {
   return state.status?.cliCapabilities?.promptAcceptsPermissionFlags === true ? (document.querySelector('input[name="permission"]:checked')?.value || 'auto') : 'auto';
 }
 
-// 优先回填当前绑定或项目记忆的档位，其次是该模型的默认档位，最后退到第一个可用档位
+// 优先回填当前模型的绑定或项目记忆；没有记录时沿用原档位。
 function preferredEffort(options) {
-  const candidates = [state.status?.binding?.effort, state.status?.defaults?.effort, currentModel()?.defaultEffort];
-  return candidates.map((v) => String(v || '').trim()).find((v) => options.includes(v)) || options[0] || '';
+  const alias = currentModel()?.alias;
+  const candidates = [alias && state.status?.binding?.model === alias && state.status?.binding?.effort, alias && state.status?.defaults?.model === alias && state.status?.defaults?.effort];
+  return candidates.map((v) => String(v || '').trim()).find((v) => options.includes(v)) || (options.includes('default') ? 'default' : '');
 }
 
-function renderEfforts() {
+function renderEfforts(preserve = '') {
   const box = $('effort');
   const options = effortOptions();
+  state.effortAvailabilityKey = `${currentModel()?.alias || ''}\0${effortUnavailableReason()}`;
   box.replaceChildren();
   if (!options.length) {
     const label = document.createElement('label');
@@ -296,12 +311,13 @@ function renderEfforts() {
     box.append(label);
     box.dataset.disabled = 'true';
     box.setAttribute('aria-disabled', 'true');
-    $('effortHint').textContent = '当前模型不支持切换思考档位';
+    $('effortHint').textContent = effortUnavailableReason() || '当前模型不支持切换思考档位';
     return;
   }
   box.dataset.disabled = 'false';
   box.removeAttribute('aria-disabled');
-  const selected = preferredEffort(options);
+  const rememberedDraft = state.effortDrafts.get(currentModel()?.alias);
+  const selected = options.includes(preserve) ? preserve : options.includes(rememberedDraft) ? rememberedDraft : preferredEffort(options);
   for (const value of options) {
     const label = document.createElement('label');
     const radio = document.createElement('input');
@@ -309,19 +325,32 @@ function renderEfforts() {
     radio.name = 'effort';
     radio.value = value;
     radio.checked = value === selected;
-    const shown = EFFORT_LABELS[value] || value;
+    const shown = value === 'default' ? '沿用原档位' : (EFFORT_LABELS[value] || value);
     if (shown !== value) label.title = value;
     label.append(radio, document.createTextNode(shown));
     box.append(label);
   }
   const fallback = currentModel()?.defaultEffort;
-  $('effortHint').textContent = fallback && options.includes(fallback) ? `默认档位：${fallback}` : '';
+  $('effortHint').textContent = fallback && options.includes(fallback) ? `沿用会话或模型设置（模型默认：${fallback}）` : '沿用会话或模型原有设置';
 }
 
 /* ----------------------------------------------------------------- 会话 */
 
 function sessionTitleOf(session) {
   return session.title || session.lastPrompt || session.id;
+}
+
+function selectSession(id) {
+  state.selected = id || '';
+  state.rejected = '';
+  // 跨模型确认只适用于这一条会话与当前模型。
+  $('force').checked = false;
+}
+
+function modelDiffers(session) {
+  const last = session?.lastModel;
+  const model = currentModel();
+  return !!last?.known && (last.alias ? last.alias !== model?.alias : !!last.modelId && last.modelId !== model?.model);
 }
 
 function newSessionRow() {
@@ -332,7 +361,7 @@ function newSessionRow() {
   radio.type = 'radio';
   radio.name = 'session';
   radio.checked = state.selected === '';
-  radio.addEventListener('change', () => { state.selected = ''; state.rejected = ''; checkMismatch(); });
+  radio.addEventListener('click', () => { selectSession(''); checkMismatch(); });
   const body = el('span', 'session-body');
   const line1 = el('span', 'session-line1');
   line1.append(el('span', 'session-title', '新开独立会话'));
@@ -352,7 +381,7 @@ function sessionRow(session) {
   radio.type = 'radio';
   radio.name = 'session';
   radio.checked = state.selected === session.id;
-  radio.addEventListener('change', () => { state.selected = session.id; state.rejected = ''; checkMismatch(); });
+  radio.addEventListener('change', () => { selectSession(session.id); checkMismatch(); });
   const body = el('span', 'session-body');
   const title = sessionTitleOf(session);
   const line1 = el('span', 'session-line1');
@@ -370,10 +399,7 @@ function sessionRow(session) {
   const modelName = session.lastModel?.alias || session.lastModel?.modelId || '模型未知';
   const line2 = el('span', 'session-line2');
   line2.append(el('span', 'session-meta', `${project} · ${modelName}`));
-  const model = currentModel();
-  const last = session.lastModel;
-  const differs = !!last?.known && (last.alias ? last.alias !== model?.alias : !!last.modelId && last.modelId !== model?.model);
-  if (differs) line2.append(el('span', 'tag tag-warn', '模型不同'));
+  if (modelDiffers(session)) line2.append(el('span', 'tag tag-warn', '模型不同'));
   if (session.workDirExists === false) {
     row.dataset.invalid = 'true';
     line2.append(el('span', 'tag', '目录不存在'));
@@ -406,19 +432,28 @@ function renderSessions() {
   box.replaceChildren(...rows);
 }
 
+function boundResumeApproved(id) {
+  const binding = state.status?.binding, approval = binding?.forceResumeApproval;
+  return !!approval && !!id && approval.sessionId === id && binding.sessionId === id
+    && approval.model === $('model').value && binding.model === approval.model
+    && approval.convId === state.convId && approval.workspace === binding.workspace
+    && binding.workspace === state.status.workspace;
+}
+
 function checkMismatch() {
   const session = state.knownSessions.get(state.selected || state.rejected);
   const last = session?.lastModel;
-  const model = currentModel();
-  const different = last?.known && (last.alias ? last.alias !== model?.alias : last.modelId && last.modelId !== model?.model);
+  const different = modelDiffers(session);
   $('mismatch').hidden = !different;
   $('mismatchBox').hidden = !different;
-  // 「强制续聊」平时隐藏：只有所选会话与当前模型不一致（跨模型提示出现）或已经勾选时才露出来
-  $('forceRow').hidden = !(different || state.force);
+  const approved = different && boundResumeApproved(state.selected || state.rejected);
+  $('forceRow').hidden = !different || approved;
+  if (!different || approved) $('force').checked = false;
   if (different) {
-    $('mismatch').textContent = `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
-    if (!state.force && state.selected) { state.rejected = state.selected; state.selected = ''; }
-    if (state.force && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+    $('mismatch').textContent = approved ? `该会话与当前模型不同，已确认下一次强制续聊。` : `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
+    if (approved && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
+    if (!approved && !$('force').checked && state.selected) { state.rejected = state.selected; state.selected = ''; }
+    if ($('force').checked && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
   } else if (state.rejected) {
     state.selected = state.rejected;
     state.rejected = '';
@@ -426,33 +461,51 @@ function checkMismatch() {
   $('useSessionModel').hidden = !(different && last?.alias && state.models.some((m) => m.alias === last.alias));
   const selectedSession = state.knownSessions.get(state.selected);
   const dir = selectedSession?.workDir || selectedSession?.projectWorkDir || '';
-  const invalid = !!selectedSession && !selectedSession.workDirExists;
+  const invalid = selectedSession?.workDirExists === false;
   $('sessionDirHint').hidden = !invalid && (!selectedSession || selectedSession.isCurrentProject);
   $('sessionDirHint').textContent = invalid ? `所选会话的工作目录无效或不存在：${dir || '未知目录'}，无法绑定或交接。` : `将绑定或交接至该会话目录：${dir}`;
-  $('apply').disabled = invalid;
-  $('handoff').disabled = invalid;
-  renderSessions();
+  const disabled = invalid || !state.initialized || state.submitting || !!(state.selected && !selectedSession);
+  $('apply').disabled = disabled || !currentModel();
+  const boundRecovery = state.status?.workspaceExists === false && !!state.status?.binding && state.selected === (state.status.binding.sessionId || '');
+  $('handoff').disabled = boundRecovery ? (!state.initialized || state.submitting) : disabled;
+  // 只同步选中项，避免键盘切换时重建整个列表，丢失焦点和滚动位置。
+  for (const row of $('sessions').querySelectorAll('.session')) {
+    row.querySelector('input').checked = row.dataset.sessionId === state.selected;
+  }
+  const effortKey = `${currentModel()?.alias || ''}\0${effortUnavailableReason()}`;
+  if (state.effortAvailabilityKey !== effortKey) renderEfforts(document.querySelector('input[name="effort"]:checked')?.value || '');
   renderContext();
 }
 
-let sessionRequest = 0;
-async function loadSessions(clearMissing = false) {
+let sessionRequest = 0, searchTimer;
+async function loadSessions(append = false, refreshListing = false) {
   const request = ++sessionRequest;
-  const data = await api('/api/sessions?' + query({ all: $('showAll').checked ? '1' : '0', q: $('search').value }));
-  if (request !== sessionRequest) return;
-  state.sessions = data.sessions;
-  for (const session of data.sessions) state.knownSessions.set(session.id, session);
-  if (clearMissing || !$('showAll').checked) {
-    if (state.selected && !state.sessions.some((s) => s.id === state.selected)) state.selected = '';
-    if (state.rejected && !state.sessions.some((s) => s.id === state.rejected)) state.rejected = '';
+  const offset = append ? state.sessionOffset : 0;
+  let data;
+  try {
+    data = await api('/api/sessions?' + query({ all: $('showAll').checked ? '1' : '0', q: $('search').value.trim(), limit: '30', offset: String(offset), include: state.selected || state.rejected || '', refresh: refreshListing ? '1' : '0' }));
+  } catch (error) {
+    if (request === sessionRequest) throw error;
+    return;
   }
-  $('searchCount').textContent = `${data.sessions.length} 条`;
+  if (request !== sessionRequest) return;
+  const items = Array.isArray(data.sessions) ? data.sessions : [];
+  state.sessions = append ? [...state.sessions, ...items.filter((item) => !state.sessions.some((old) => old.id === item.id))] : items;
+  for (const session of items) state.knownSessions.set(session.id, session);
+  // Older sidecars ignore pagination; do not show a nonfunctional load-more button.
+  state.sessionOffset = offset + 30;
+  state.sessionHasMore = data.hasMore === true;
+  $('sessionsMore').hidden = !state.sessionHasMore;
+  const choice = state.selected || state.rejected;
+  if (choice && !state.sessions.some((s) => s.id === choice)) selectSession('');
+  $('searchCount').textContent = `${typeof data.total === 'number' ? data.total : state.sessions.length} 条`;
+  renderSessions();
   checkMismatch();
 }
 
 function targetWorkspace() {
   const s = state.knownSessions.get(state.selected);
-  return s ? (s.workDir || s.projectWorkDir) : state.workspace;
+  return s ? (s.workDir || s.projectWorkDir) : (state.status?.workspace || state.workspace);
 }
 
 /* --------------------------------------------------------------- 绑定摘要 */
@@ -461,9 +514,10 @@ function effectiveConfig() {
   const data = state.status;
   const binding = data?.binding;
   const defaults = data?.defaults;
+  const defaultAvailable = state.models.some((model) => model.alias === defaults?.model);
   return {
-    model: binding?.model || defaults?.model || '',
-    effort: binding ? (binding.effort || '') : (defaults?.effort || ''),
+    model: binding?.model || (defaultAvailable ? defaults.model : state.models[0]?.alias) || '',
+    effort: binding ? (binding.effort || '') : (defaultAvailable ? defaults?.effort || '' : ''),
     permission: binding?.permissionMode || defaults?.permissionMode || 'auto',
     sessionId: binding ? (binding.sessionId || '') : '',
   };
@@ -482,12 +536,11 @@ function draftDirty() {
 
 function renderContext() {
   const data = state.status;
-  const session = state.knownSessions.get(state.selected);
-  const dir = session ? (session.workDir || session.projectWorkDir) : state.workspace;
+  const dir = data?.workspace || state.workspace;
   const name = (dir || '').split('/').filter(Boolean).pop();
   $('contextDir').textContent = name || '未获取工作区';
   $('contextDir').title = dir || '';
-  $('contextCross').hidden = !(session && !session.isCurrentProject);
+  $('contextCross').hidden = !data?.binding?.workspace || data.workspace === state.workspace;
   const branch = state.diff?.isRepo ? state.diff.branch : '';
   $('contextBranch').hidden = !branch;
   $('contextBranch').textContent = branch || '';
@@ -496,17 +549,18 @@ function renderContext() {
   const model = state.models.find((m) => m.alias === base.model);
   const parts = [model ? (model.displayName || model.alias) : (base.model || '未选择模型')];
   if (model) parts.push(model.isLocal ? '本地' : '云端');
-  // 生效档位同样按「存档值 → 模型默认档位 → 第一个可用档位」落点，和表单初始选中保持一致
-  const baseOptions = (Array.isArray(model?.supportEfforts) ? model.supportEfforts : []).map((v) => String(v || '').trim()).filter(Boolean);
-  const landed = [base.effort, model?.defaultEffort].map((v) => String(v || '').trim()).find((v) => baseOptions.includes(v)) || baseOptions[0] || '';
-  if (landed) parts.push(`思考 ${landed}`);
+  // 摘要反映已保存的设置。旧档位无法应用时，显示将沿用原有设置。
+  const boundReason = model?.effortUnavailableReason || state.knownSessions.get(base.sessionId)?.effortSessionReason;
+  if (base.effort && !boundReason) parts.push(`思考 ${base.effort}`);
+  else if (model?.supportEfforts?.length) parts.push('思考 沿用原档位');
   parts.push(`权限 ${base.permission}`);
   const boundSession = state.knownSessions.get(base.sessionId);
   parts.push(boundSession ? sessionTitleOf(boundSession) : (base.sessionId ? '已绑定历史会话' : '新开独立会话'));
   $('contextConfig').textContent = parts.join(' · ');
+  $('contextConfig').title = $('contextConfig').textContent;
 
   const dirty = draftDirty();
-  $('contextDraft').hidden = !dirty;
+  $('contextDraft').hidden = !state.initialized || !dirty;
   $('apply').textContent = !data?.binding ? '应用配置并同步' : dirty ? '应用新配置' : state.selected ? '原位续聊并同步' : '重新同步到对话';
 }
 
@@ -655,11 +709,12 @@ function renderTurns(box, data) {
 
 async function loadConversation(sessionId) {
   const box = $('conversation');
+  const request = ++state.conversationRequest;
   if (!sessionId) {
     clear(box).append(el('p', 'hint', '绑定或运行到 Kimi 会话后，这里会显示最近几轮问答。'));
     return;
   }
-  const request = ++state.conversationRequest;
+  clear(box).append(el('p', 'hint', '正在读取对话…'));
   try {
     const data = await api('/api/session-preview?' + new URLSearchParams({ id: sessionId, turns: '8' }));
     if (request !== state.conversationRequest) return;
@@ -735,7 +790,9 @@ function paintVersion() {
 }
 
 async function fetchUpdate(force) {
+  const request = state.update.request;
   const data = await api('/api/update' + (force ? '?force=1' : ''));
+  if (request !== state.update.request) return data;
   state.update.info = data;
   if (data.currentVersion) state.update.baselineVersion = data.currentVersion;
   paintVersion();
@@ -861,16 +918,22 @@ function renderUpdateFailed(st) {
 }
 
 function stopUpdatePolling() {
-  clearInterval(state.update.pollTimer);
+  clearTimeout(state.update.pollTimer);
   state.update.pollTimer = 0;
 }
 
-async function pollUpdateStatus() {
+function updateDialogActive(request) {
+  return request === state.update.request && $('updateDialog').open;
+}
+
+async function pollUpdateStatus(request) {
   try {
     const data = await api('/api/update/status');
+    if (!updateDialogActive(request)) return;
     const st = data.state || {};
-    // 版本号已经变了也视为升级完成：侧车重启后状态文件可能还没被读到
-    const upgraded = Boolean(data.currentVersion && state.update.upgradeFrom && data.currentVersion !== state.update.upgradeFrom);
+    // 安装阶段可能已换掉 plugin.json，此时启用和回滚仍未结束。只有缺失状态时才用版本号兜底。
+    const upgraded = (!st.status || st.status === 'idle') && data.currentVersion === state.update.lastState?.targetVersion
+      && data.currentVersion && data.currentVersion !== state.update.upgradeFrom;
     if (st.status === 'done' || upgraded) {
       stopUpdatePolling();
       renderUpdateDone(upgraded ? data.currentVersion : (st.targetVersion || data.currentVersion));
@@ -881,16 +944,18 @@ async function pollUpdateStatus() {
       renderUpdateFailed(st);
       return;
     }
-    renderUpdateProgress(st, false);
+    renderUpdateProgress(st.status === 'running' ? st : null, false);
   } catch {
+    if (!updateDialogActive(request)) return;
     // 升级在独立进程组里跑：侧车重启造成的短暂网络失败不代表升级失败，继续轮询等重连
     renderUpdateProgress(null, true);
   }
+  startUpdatePolling();
 }
 
 function startUpdatePolling() {
   stopUpdatePolling();
-  state.update.pollTimer = setInterval(pollUpdateStatus, 1000);
+  state.update.pollTimer = setTimeout(pollUpdateStatus, 1000, state.update.request);
 }
 
 async function checkUpdateInDialog() {
@@ -898,17 +963,18 @@ async function checkUpdateInDialog() {
   renderUpdateChecking();
   try {
     const data = await fetchUpdate(true);
-    if (request !== state.update.request || !$('updateDialog').open) return;
+    if (!updateDialogActive(request)) return;
     if (data.error) renderUpdateError(data.error);
     else if (data.hasUpdate) renderUpdateAvailable(data);
     else renderUpdateLatest(data);
   } catch (e) {
-    if (request !== state.update.request || !$('updateDialog').open) return;
+    if (!updateDialogActive(request)) return;
     renderUpdateError(e.message);
   }
 }
 
 async function openUpdateDialog() {
+  const request = ++state.update.request;
   const dialog = $('updateDialog');
   renderUpdateChecking();
   openDialog(dialog);
@@ -916,7 +982,7 @@ async function openUpdateDialog() {
   try {
     const data = await api('/api/update/status');
     const st = data.state || {};
-    if (!dialog.open) return;
+    if (!updateDialogActive(request)) return;
     if (st.status === 'running') {
       state.update.upgradeFrom = st.fromVersion || state.update.baselineVersion;
       renderUpdateProgress(st);
@@ -926,20 +992,22 @@ async function openUpdateDialog() {
   } catch {
     // 读不到状态就按普通手动检查处理
   }
-  await checkUpdateInDialog();
+  if (updateDialogActive(request)) await checkUpdateInDialog();
 }
 
 async function startUpdate() {
+  const request = ++state.update.request;
   const info = state.update.info;
   const button = $('updateUpgrade');
   if (button) button.disabled = true;
   try {
     const result = await post('/api/update/start', { targetVersion: info?.latestVersion || '' });
+    if (!updateDialogActive(request)) return;
     state.update.upgradeFrom = info?.currentVersion || state.update.baselineVersion;
     renderUpdateProgress(result.state || {});
     startUpdatePolling();
   } catch (e) {
-    renderUpdateBlocked(e.message);
+    if (updateDialogActive(request)) renderUpdateBlocked(e.message);
   } finally {
     if (button) button.disabled = false;
   }
@@ -976,7 +1044,9 @@ function diffFileRow(file) {
   const cut = file.path.lastIndexOf('/') + 1;
   pathBox.append(el('span', 'diff-dir', file.path.slice(0, cut)), el('span', 'diff-name', file.path.slice(cut)));
   const nums = el('span', 'diff-nums');
-  nums.append(el('span', 'diff-count', `+${file.added || 0}`), el('span', 'diff-count diff-count-del', `-${file.deleted || 0}`));
+  const added = file.partial ? (file.added ? `+${file.added}…` : '+?') : `+${file.added || 0}`;
+  if (file.partial) nums.title = '仅统计了预览范围内的新增行';
+  nums.append(el('span', 'diff-count', added), el('span', 'diff-count diff-count-del', `-${file.deleted || 0}`));
   const copyPath = el('button', 'btn btn-quiet', '复制路径');
   copyPath.type = 'button';
   copyPath.addEventListener('click', (event) => {
@@ -1001,7 +1071,7 @@ function renderDiff() {
   count.textContent = String(files.length);
   $('diffSummary').textContent = !data ? '暂无改动'
     : !data.isRepo ? '当前目录不是 Git 仓库'
-      : `${files.length} 个文件 · +${summary.added} −${summary.deleted}${data.truncated ? ' · 补丁过大已截断' : ''}`;
+      : `${files.length} 个文件 · +${summary.added} −${summary.deleted}${data.partial ? ' · 新增行仅部分统计' : ''}${data.truncated ? ' · 部分补丁未展示' : ''}`;
   const box = clear($('diffFiles'));
   if (files.length) box.append(...files.map(diffFileRow));
   $('diff').hidden = files.length > 0;
@@ -1013,60 +1083,97 @@ function renderDiff() {
 }
 
 async function loadDiff() {
-  state.diff = await api('/api/diff?' + query());
+  const request = ++state.diffRequest;
+  let diff;
+  try {
+    diff = await api('/api/diff?' + query());
+  } catch (error) {
+    if (request === state.diffRequest) throw error;
+    return;
+  }
+  if (request !== state.diffRequest) return;
+  state.diff = diff;
   renderDiff();
 }
 
 /* ------------------------------------------------------------------ 状态 */
 
 function paintStatus(data) {
+  const previous = state.status;
+  const finished = !!previous && ((!data.activeRun && !!previous.activeRun)
+    || (!!data.lastRun && data.lastRun.runId !== previous.lastRun?.runId));
+  const bindingChanged = (previous?.binding?.sessionId || '') !== (data.binding?.sessionId || '') || (previous?.binding?.workspace || '') !== (data.binding?.workspace || '');
+  const directoryChanged = !!previous && previous.workspace !== data.workspace;
+  if (previous?.binding && !data.binding) { state.initialized = false; state.effortDrafts.clear(); }
+  if (directoryChanged) {
+    ++sessionRequest; ++state.diffRequest;
+    state.sessions = []; state.knownSessions.clear(); state.diff = null;
+    state.sessionOffset = 0; state.sessionHasMore = false; $('sessionsMore').hidden = true;
+    renderDiff(); renderSessions();
+  }
+  // 只跟随后台自动生成的会话 ID，保留用户尚未应用的会话选择。
+  const followBinding = bindingChanged && !state.rejected && state.selected === (previous?.binding?.sessionId || '');
   state.status = data;
   $('workspace').textContent = '当前工作目录：' + data.workspace;
+  $('workspace').title = data.workspace + '（点击复制）';
+  if (data.workspaceExists === false) notice('当前绑定的工作目录不存在，请选择有效会话或解除绑定。', 'error');
   $('lock').textContent = data.activeRun ? '运行中' : data.binding ? '已锁定' : '未锁定';
   $('lock').dataset.tone = data.activeRun ? 'running' : data.binding ? 'locked' : 'idle';
   if (!state.initialized && state.models.length) {
-    renderModels(data.binding?.model || data.defaults.model);
+    renderModels(effectiveConfig().model);
     const radio = document.querySelector(`input[name="permission"][value="${data.binding?.permissionMode || data.defaults.permissionMode}"]`);
     if (radio) radio.checked = true;
-    state.selected = data.binding?.sessionId || '';
+    selectSession(data.binding?.sessionId);
     state.initialized = true;
     modelChanged();
+  } else if (followBinding) {
+    selectSession(data.binding?.sessionId);
+    checkMismatch();
   }
   $('permissionSelector').hidden = data.cliCapabilities?.promptAcceptsPermissionFlags !== true;
+  checkMismatch();
   paintRun(data);
   if (data.health) paintHealth(data.health);
-  const sessionId = data.binding?.sessionId || data.activeRun?.sessionId || data.lastRun?.sessionId || '';
-  if (sessionId !== state.conversationId) {
+  const sessionId = data.binding?.sessionId || data.activeRun?.sessionId || (!data.binding && data.lastRun?.sessionId) || '';
+  if (sessionId !== state.conversationId || finished || !previous) {
     state.conversationId = sessionId;
     loadConversation(sessionId);
   }
   renderContext();
+  return { finished, bindingChanged, directoryChanged };
 }
 
-async function poll() {
-  if (document.hidden || state.polling) return;
-  state.polling = true;
+async function poll(refreshAll = false) {
+  if (window.sidecar && (!state.workspace || !state.convId)) return;
+  clearTimeout(pollTimer);
+  const request = ++state.statusRequest;
   try {
-    const data = await api('/api/status?' + query());
+    const data = await api('/api/status?' + query({ workspace: state.workspace }));
+    if (request !== state.statusRequest) return;
     const hadStatus = !!state.status;
     const wasRunning = !!state.status?.activeRun;
-    paintStatus(data);
-    if (wasRunning && !data.activeRun) await loadDiff();
+    const { finished, bindingChanged, directoryChanged } = paintStatus(data);
     // 轮询第一次发现「空闲 → 运行中」时自动切到任务页
     if (hadStatus && !wasRunning && data.activeRun) selectTab('task');
+    if (refreshAll || !hadStatus || finished || directoryChanged) loadDiff().catch((e) => notice(e.message, 'error'));
+    if (refreshAll || !hadStatus || finished || bindingChanged) loadSessions(false, true).catch((e) => notice(e.message, 'error'));
   } catch (e) {
-    notice(e.message, 'error');
+    if (request === state.statusRequest) notice(e.message, 'error');
   } finally {
-    state.polling = false;
-    schedulePoll(state.status?.activeRun ? 1000 : 5000);
+    if (request === state.statusRequest) schedulePoll(state.status?.activeRun ? 1000 : 5000);
   }
 }
 
 async function refresh() {
   try {
-    paintHealth(await api('/api/health'));
-    await poll();
-    await Promise.all([loadSessions(), loadDiff()]);
+    if (window.sidecar && !state.workspace) {
+      setWorkspace(await window.sidecar.getWorkspaceUris?.());
+      return;
+    }
+    if (!state.convId) throw new Error('无法获取当前对话，请在 Antigravity 对话中重新打开控制台');
+    if (!state.models.length) await loadOptions();
+    api('/api/health').then(paintHealth).catch((e) => notice(e.message, 'error'));
+    await poll(true);
   } catch (e) {
     notice(e.message, 'error');
   }
@@ -1074,31 +1181,42 @@ async function refresh() {
 
 async function loadOptions() {
   const data = await api('/api/options');
+  state.doctorCommand = typeof data.doctorCommand === 'string' && data.doctorCommand ? data.doctorCommand : DOCTOR_COMMAND;
   state.models = data.models;
+  if (!state.models.length) throw new Error('没有可用模型，请在 config.toml 中配置模型后刷新');
   const local = data.models.filter((m) => m.isLocal).length;
   $('modelStats').textContent = `云端 ${data.models.length - local} 个 · 本地 ${local} 个`;
   renderModels(data.defaultModel);
   modelChanged();
 }
 
-async function deliver(message) {
-  if (window.sidecar?.agent?.sendMessage && state.convId) {
-    await window.sidecar.agent.sendMessage(message);
-    notice('已发送到当前对话', 'success');
-    return;
-  }
-  if (window.sidecar) throw new Error('无法获取当前对话，请在 Antigravity 对话中打开控制台');
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(message);
-    notice('独立调试：消息已复制到剪贴板', 'success');
-  } else {
-    notice('无法访问剪贴板，请手动复制下方消息', 'error');
-    $('logs').textContent = message;
-    $('logs').closest('details').open = true;
+async function deliver(message, completed) {
+  try {
+    if (window.sidecar) {
+      await window.sidecar.agent.sendMessage(message);
+      notice('已发送到当前对话', 'success');
+    } else {
+      await navigator.clipboard.writeText(message);
+      notice('独立调试：消息已复制到剪贴板', 'success');
+    }
+  } catch {
+    const reason = window.sidecar ? '消息未能发送到对话' : '无法自动复制到剪贴板';
+    notice(`${completed}，${reason}`, 'error');
+    $('deliveryReason').textContent = `${completed}，${reason}。请复制以下内容，粘贴到 Antigravity 对话中。`;
+    $('deliveryText').value = message;
+    $('copyDelivery').textContent = '复制全文';
+    openDialog($('deliveryDialog'));
+    $('deliveryText').select();
   }
 }
 
 async function action(button, task) {
+  const submitting = button === $('apply') || button === $('handoff');
+  if (submitting) {
+    if (state.submitting) return;
+    state.submitting = true;
+    checkMismatch();
+  }
   button.disabled = true;
   notice('处理中…');
   try {
@@ -1106,15 +1224,18 @@ async function action(button, task) {
   } catch (e) {
     notice(e.message, 'error');
   } finally {
+    if (submitting) state.submitting = false;
     button.disabled = false;
     checkMismatch();
   }
 }
 
 function modelChanged() {
+  $('force').checked = false;
   renderEfforts();
   renderQuickPicks();
   renderLocalNote();
+  renderSessions();
   checkMismatch();
 }
 
@@ -1125,13 +1246,42 @@ function setWorkspace(uris) {
   } catch {
     state.workspace = '';
   }
+  clearTimeout(searchTimer);
+  clearTimeout(pollTimer);
+  notice('');
+  ++sessionRequest;
+  ++state.statusRequest;
+  ++state.diffRequest;
+  ++state.previewRequest;
+  if ($('previewDialog').open) $('previewDialog').close();
+  if ($('stopConfirmDialog').open) $('stopConfirmDialog').close('');
   state.initialized = false;
-  state.selected = '';
-  state.rejected = '';
+  selectSession('');
+  state.sessions = [];
+  state.sessionOffset = 0; state.sessionHasMore = false; $('sessionsMore').hidden = true;
+  $('showAll').checked = false;
+  $('search').value = '';
+  $('searchClear').hidden = true;
+  $('searchCount').textContent = '';
+  $('workspace').textContent = '正在获取工作区…';
+  $('workspace').title = '';
+  $('lock').textContent = '读取中';
+  $('lock').dataset.tone = 'idle';
   state.status = null;
   state.diff = null;
+  state.diffExpanded = false;
   state.conversationId = '';
   state.knownSessions.clear();
+  state.effortDrafts.clear();
+  loadConversation('');
+  paintRun({});
+  renderDiff();
+  renderSessions();
+  checkMismatch();
+  if (window.sidecar && !state.workspace) {
+    notice('未获取到工作区，请先在 Antigravity 中打开项目', 'error');
+    return;
+  }
   refresh();
 }
 
@@ -1153,7 +1303,7 @@ function bindEvents() {
 
   $('model').addEventListener('change', modelChanged);
   // 思考档位不在 modelChanged 里重绘，但它会改变草稿脏态，必须自己刷新摘要条
-  $('effort').addEventListener('change', renderContext);
+  $('effort').addEventListener('change', () => { state.effortDrafts.set(currentModel()?.alias, effort()); renderContext(); });
   for (const input of document.querySelectorAll('input[name="modelScope"]')) {
     input.addEventListener('change', () => {
       state.modelScope = input.value;
@@ -1168,39 +1318,44 @@ function bindEvents() {
       renderLogs(state.status?.activeRun || state.status?.lastRun || null);
     });
   }
-  $('force').addEventListener('change', () => { state.force = $('force').checked; checkMismatch(); });
+  $('force').addEventListener('change', checkMismatch);
 
   $('useSessionModel').addEventListener('click', () => {
     const wanted = state.rejected || state.selected;
     const alias = state.knownSessions.get(wanted)?.lastModel?.alias;
     if (!alias) return;
     renderModels(alias);
-    state.selected = wanted;
-    state.rejected = '';
+    selectSession(wanted);
     modelChanged();
     notice(`已切回 ${alias}，并恢复选中该会话`, 'success');
   });
 
   $('revertDraft').addEventListener('click', () => {
+    state.effortDrafts.clear();
     const base = effectiveConfig();
     if (base.model) renderModels(base.model);
     const radio = document.querySelector(`input[name="permission"][value="${base.permission}"]`);
     if (radio) radio.checked = true;
-    state.selected = base.sessionId;
-    state.rejected = '';
-    state.force = false;
-    $('force').checked = false;
+    selectSession(base.sessionId);
+    if (base.sessionId && !state.sessions.some((s) => s.id === base.sessionId)) {
+      $('search').value = '';
+      $('searchClear').hidden = true;
+      $('showAll').checked = !state.knownSessions.get(base.sessionId)?.isCurrentProject;
+      loadSessions().catch((e) => notice(e.message, 'error'));
+    }
     modelChanged();
     notice('已还原到当前生效配置', 'success');
   });
 
-  let searchTimer;
+  $('sessionsMore').addEventListener('click', () => loadSessions(true).catch((e) => notice(e.message, 'error')));
   $('search').addEventListener('input', () => {
     $('searchClear').hidden = !$('search').value;
     clearTimeout(searchTimer);
+    ++sessionRequest;
     searchTimer = setTimeout(() => loadSessions().catch((e) => notice(e.message, 'error')), 180);
   });
   $('searchClear').addEventListener('click', () => {
+    clearTimeout(searchTimer);
     $('search').value = '';
     $('searchClear').hidden = true;
     $('search').focus();
@@ -1209,17 +1364,27 @@ function bindEvents() {
 
   $('showAll').addEventListener('change', () => {
     if (!$('showAll').checked) {
-      for (const key of ['selected', 'rejected']) if (state[key] && !state.knownSessions.get(state[key])?.isCurrentProject) state[key] = '';
+      if (!state.knownSessions.get(state.selected || state.rejected)?.isCurrentProject) selectSession('');
       state.sessions = state.sessions.filter((session) => session.isCurrentProject);
+      renderSessions();
       checkMismatch();
     }
-    loadSessions(!$('showAll').checked).catch((e) => notice(e.message, 'error'));
+    loadSessions().catch((e) => notice(e.message, 'error'));
   });
 
   $('refresh').addEventListener('click', refresh);
   $('healthRecheck').addEventListener('click', recheckHealth);
   $('localRecheck').addEventListener('click', recheckHealth);
-  $('copyDoctor').addEventListener('click', () => copy(DOCTOR_COMMAND, '已复制体检命令'));
+  $('copyDoctor').addEventListener('click', () => copy(state.doctorCommand, '已复制体检命令'));
+  $('copyDelivery').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('deliveryText').value);
+      $('copyDelivery').textContent = '已复制';
+    } catch {
+      $('deliveryText').select();
+      $('copyDelivery').textContent = '已全选，请手动复制';
+    }
+  });
   $('noticeClose').addEventListener('click', () => notice(''));
   $('workspace').addEventListener('click', () => copy(state.status?.workspace || state.workspace, '已复制工作目录路径'));
   $('goConfig').addEventListener('click', () => selectTab('config'));
@@ -1237,28 +1402,40 @@ function bindEvents() {
   $('apply').addEventListener('click', () => action($('apply'), async () => {
     if (!state.convId) throw new Error('无法获取当前对话 ID');
     if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目');
-    const result = await post('/api/bind', { workspace: targetWorkspace(), model: $('model').value, permissionMode: permission(), effort: effort(), sessionId: state.selected, forceResume: state.force });
-    await deliver(result.message);
+    const result = await post('/api/bind', { workspace: targetWorkspace(), model: $('model').value, permissionMode: permission(), effort: effort(), sessionId: state.selected, forceResume: $('force').checked || boundResumeApproved(state.selected) });
+    state.effortDrafts.clear();
+    ++state.statusRequest;
     await poll();
+    await deliver(result.message, '配置已保存');
   }));
 
   $('handoff').addEventListener('click', () => action($('handoff'), async () => {
     if (!state.convId) throw new Error('无法获取当前对话 ID');
     if (window.sidecar && !state.workspace) throw new Error('未获取到工作区，请先在 Antigravity 中打开项目');
     const result = await post('/api/handoff', { workspace: targetWorkspace(), sessionId: state.selected });
-    await deliver(result.message);
+    ++state.statusRequest;
     await poll();
+    await deliver(result.message, '已解除绑定');
   }));
 
   $('stop').addEventListener('click', () => {
     const dialog = $('stopConfirmDialog');
+    const runId = state.status?.activeRun?.runId;
+    if (!runId) return;
+    dialog.dataset.runId = runId;
     dialog.returnValue = '';
     openDialog(dialog);
   });
   $('stopConfirmDialog').addEventListener('close', () => {
-    if ($('stopConfirmDialog').returnValue !== 'stop') return;
+    const dialog = $('stopConfirmDialog');
+    if (dialog.returnValue !== 'stop') return;
+    const runId = dialog.dataset.runId;
+    if (!runId || runId !== state.status?.activeRun?.runId) {
+      notice('原任务已结束或已切换，未停止其他任务。', 'success');
+      return;
+    }
     action($('stop'), async () => {
-      const result = await post('/api/stop', { runId: state.status?.activeRun?.runId });
+      const result = await post('/api/stop', { runId });
       notice(result.message, 'success');
       await poll();
     });
@@ -1282,7 +1459,7 @@ function bindEvents() {
 let pollTimer;
 function schedulePoll(delay) {
   clearTimeout(pollTimer);
-  if (!document.hidden) pollTimer = setTimeout(poll, delay);
+  if (!document.hidden && state.models.length) pollTimer = setTimeout(poll, delay);
 }
 
 state.tab = 'config';
@@ -1291,7 +1468,6 @@ bindEvents();
 selectTab('config');
 (async () => {
   try {
-    await loadOptions();
     if (window.sidecar?.getWorkspaceUris) {
       try {
         setWorkspace(await window.sidecar.getWorkspaceUris());
@@ -1302,7 +1478,6 @@ selectTab('config');
       setWorkspace([]);
     }
     if (window.sidecar?.onWorkspaceChange) window.sidecar.onWorkspaceChange(setWorkspace);
-    schedulePoll(0);
   } catch (e) {
     notice(e.message, 'error');
   }

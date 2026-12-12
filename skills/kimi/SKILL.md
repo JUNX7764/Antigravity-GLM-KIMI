@@ -8,7 +8,7 @@ description: >-
 
 > **触发、锁定与退出边界**：仅在用户通过 `/kimi` 显式召唤、或明确点名交给 Kimi 时启用；消息涉及 `/codex` 或 Codex 时一律不启用。一旦本对话通过 `/kimi` 选定项目、模型与权限，**自动在本对话内锁定并沿用**——后续普通消息无需再敲 `/kimi`，直到用户说「仅用 Antigravity」或「结束协同」才解除（执行 `bind --clear`，且仅在返回 `ok: true` 后才告知已退出）。协同期间请遵循 **「Antigravity 管 Why & What（需求对齐、人话沟通、架构边界、验收把关），Kimi 管 How（地道工程实现、极速出稿、现场自测）」** 的分工，未经用户允许不要由 Antigravity 自己改业务源码。
 >
-> **脚本路径**：下文命令使用插件安装后的字面量绝对路径（便于 Antigravity 的 Always Allow 前缀自动放行）。插件尚未安装时，把 `/Users/Chester/.gemini/config/plugins/kimi-collaborator` 换成仓库目录 `/Users/Chester/Documents/GitHub/Antigravity-GLM-KIMI` 即可。
+> **脚本路径**：如下面是相对路径，先进入包含当前技能文件的插件根目录（旧版升级器安装时默认为 `~/.gemini/config/plugins/kimi-collaborator`；从源码阅读时为仓库根目录），再执行命令。新版安装或一键升级会把命令生成为该用户安装目录的字面量绝对路径，便于 Antigravity 的 Always Allow 前缀自动放行。
 >
 > **对话 ID**：`--conv-id` 统一填 `conv-<Conversation ID>`，其中 `<Conversation ID>` 必须原样使用系统 `<user_information>` 提供的精确 UUID（例如 `conv-6f49dadd-aeeb-4823-8d96-495f547d9808`），不要省略或自拟。
 
@@ -21,18 +21,18 @@ description: >-
 
 ```bash
 # 新开独立会话（--model / --permission 省略时沿用该项目上次的记忆，新项目为 k3.1-pro + auto）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto
+node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto
 
 # 接续某条 Kimi 历史会话（会做模型一致性校验，不一致时默认按新开会话处理并在 notices 里说明）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto --session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto --session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 # 导入历史进度（只读 wire.jsonl，不调用模型、不耗额度）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --turns 4
+node skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --turns 4
 ```
 
 - `bind` 返回的 `warnings` 会说明旧权限记忆的迁移，或显式绑定的 yolo 与当前 CLI 不兼容。
-- **思考档位（可选）**：模型在 `config.toml` 里声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low` / `high` / `max`）把档位写进对话绑定与项目记忆；`bind` 返回的 `effort` 字段是最终生效值（模型不支持或取值非法时为 `null` 并在 `warnings` 说明）。`config.toml` 的 `[thinking].effort` 由派活脚本在**启动 Kimi 之前**同步（带锁、原子写回、只改这一行）；模型不支持档位时脚本不会碰 `config.toml`。
-- 查看可用模型：`node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/kimi-lib.mjs models`（动态读取 `~/.kimi-code/config.toml`，标注云端/本地与上下文大小）。
+- **思考档位（可选）**：模型在 `config.toml` 里声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low` / `high` / `max`）把档位写进对话绑定与项目记忆；`bind` 返回的 `effort` 字段是最终生效值（模型不支持或取值非法时为 `null` 并在 `warnings` 说明）。派活时通过子进程环境变量 `KIMI_MODEL_THINKING_EFFORT` 仅对本次任务生效，不改全局 `config.toml`；仅 Kimi CLI 2.9.0 及以上、`type=kimi` 且已启用思考的配置支持任务级覆盖。旧记忆中的档位无法隔离时会忽略并提示，显式请求有效档位但无法隔离时返回 `EFFORT_ISOLATION_UNSUPPORTED`。可用 `--effort default` 沿用模型或会话默认，并清除记住的档位。
+- 查看可用模型：`node skills/kimi/scripts/kimi-lib.mjs models`（动态读取 `~/.kimi-code/config.toml`，标注云端/本地与上下文大小）。
 
 ---
 
@@ -58,23 +58,23 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 
 ```bash
 # 常规派活（--model / --permission 省略时沿用对话绑定；未绑定过则必须显式给 --model）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --prompt "<简洁明确的任务指令>"
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --prompt "<简洁明确的任务指令>"
 
 # 多段方案、长清单或长报错：把指令写成文件再传
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --prompt-file "/absolute/path/to/task.md"
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --prompt-file "/absolute/path/to/task.md"
 
 # 指定续聊某条会话 / 限制最长运行时间（秒）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --session "session_xxx" --timeout 600 --prompt "<任务指令>"
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --session "session_xxx" --timeout 600 --prompt "<任务指令>"
 
 # 临时指定思考档位（省略时沿用对话绑定 / 项目记忆；模型不支持时忽略且不改 config.toml）
-node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --effort max --prompt "<任务指令>"
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --effort max --prompt "<任务指令>"
 ```
 
 - 脚本会阻塞到 Kimi 结束并输出一个 JSON（stdout），长任务可让 `run_command` 在 10 秒后转后台、完成时通知；`toolSummary` 用简短中文（如「交由 Kimi 执行」「导入 Kimi 历史」「同步 Kimi 控制台」）。
 - **原位续聊**：不带 `--session` 时自动沿用对话绑定的会话；Kimi 自带完整历史，无需重复铺垫背景。
-- **防串台**：目标模型与会话上次使用的模型不一致（尤其云端与本地之间切换）时，脚本会自动新开会话并在 `run.notices` 里提示；只有用户明确要求“强制续聊”才加 `--force-resume`。
-- 中途需要停止：`node …/run-kimi.mjs stop --workspace "/absolute/path/to/workspace"`（先 SIGTERM，3 秒未退出再 SIGKILL；也可用 `--run-id` 精确指定）。
-- 查看运行状态：`node …/run-kimi.mjs status "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>"`，返回对话绑定、项目记忆、运行中任务的当前步骤与已耗时。
+- **防串台**：目标模型与会话上次使用的模型不一致（尤其云端与本地之间切换）时，脚本会自动新开会话并在 `run.notices` 里提示；只有用户明确要求“强制续聊”才加 `--force-resume`。绑定时的强制续聊仅对同一对话、工作区、会话和目标模型的下一次匹配派活生效；派活前被拦截不消费该授权。
+- 中途需要停止：`node skills/kimi/scripts/run-kimi.mjs stop --workspace "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --run-id "<任务ID>"`（先 SIGTERM，3 秒未退出再 SIGKILL。任务 ID 从当前对话的 `status` 结果获取；多个范围取交集。全部停止需单独使用 `node skills/kimi/scripts/run-kimi.mjs stop --all`，不能与其他范围并用）。
+- 查看运行状态：`node skills/kimi/scripts/run-kimi.mjs status "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>"`，返回对话绑定、项目记忆、运行中任务的当前步骤与已耗时。
 - **等待被取消不丢任务**：`run` 的输出走日志文件，Kimi 在独立进程组里运行。即使 Antigravity 取消了这次等待（命令被结束），Kimi 仍会继续跑完；之后用 `status` 查看进度、`stop` 中断。Kimi 自行跑完后，下一次 `status` / `run` / `stop` 调用会按日志把结果补采为 `done`。
 - 不想沿用对话绑定的会话时加 `--new-session`，本次新开一条会话（跑完后对话绑定随之更新）。
 
@@ -96,7 +96,9 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 | `KIMI_CONFIG_INVALID` | `config.toml` 缺失或有语法错误 | 缺失：先安装并登录 Kimi Code CLI；语法错误：按 `message` 里的行列位置修正，或运行 `kimi doctor config`。 |
 | `PERMISSION_UNSUPPORTED` | 当前 Kimi CLI 的 `-p` 非交互模式不支持 `--yolo` | **先向用户说明并征得同意**（auto 表示 Kimi 全自动执行、不拦截高危动作）。同意后执行 `bind --conv-id … --permission auto` 让该项目记住，再重新派活（或本次加 `--allow-auto` 仅本次生效）；不同意则由 Antigravity 自己完成。 |
 | `CONCURRENT_KIMI` | 同一工作区已有 Kimi 进程在运行 | 告知用户占用的进程（`details.conflicts`），请其等待结束或用 `stop` 中断；除非用户明确要求并行，不要加 `--allow-concurrent`。 |
-| `SESSION_NOT_FOUND` / `SESSION_WORKDIR_MISMATCH` | 会话不存在，或不属于目标工作区 | 核对会话 ID，或改到会话所属目录派活，或去掉 `--session` 新开会话。 |
+| `EFFORT_ISOLATION_UNSUPPORTED` | 当前环境无法单独应用所选思考档位 | 说明原因。可切换到支持的模型，或用 `--effort default` 沿用原设置。 |
+| `RESUME_APPROVAL_CHANGED` | 启动前续聊确认已变更或已被使用 | 刷新控制台核对绑定，切勿自动追加 `--force-resume` 重试。 |
+| `SESSION_NOT_FOUND` / `SESSION_WORKDIR_MISMATCH` | 会话不存在，或不属于目标工作区 | 核对会话 ID 和绑定目录。确认新开会话时，派活加 `--new-session`。 |
 | `PROMPT_TOO_LONG` | 指令超过 512KB | 把长内容写入工作区文件，在指令中引用。 |
 
 `run.intercepted = true` 表示有工具调用被权限策略拦截（详见 `run.interceptions` 与 `run.warnings`）：告知用户被拦的动作，由用户决定切 `--permission auto` 重试，还是由 Antigravity 接管。
@@ -119,12 +121,12 @@ node /Users/Chester/.gemini/config/plugins/kimi-collaborator/skills/kimi/scripts
 - **并发拦截**：派活前检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中即拒绝，避免两个 Agent 互相覆盖改动。
 - **Git 基线**：派活前记录 `git status --short`，结束后对比得出本次改动的文件清单；本来就有未提交改动的文件若被再次修改，也能识别出来。
 - **项目记忆**：按工作区自动记住上次使用的模型、权限档位与思考档位（代码仓库用云端编码模型、写作目录用本地模型互不干扰）。
-- **思考档位**：只在模型声明了 `support_efforts` 时生效；派活前脚本把生效档位写进 `config.toml` 的 `[thinking].effort`（只改这一行，其余配置与注释原样保留），不支持的模型既不记录也不改文件。
+- **思考档位**：只在模型声明了 `support_efforts` 时生效；派活时通过 `KIMI_MODEL_THINKING_EFFORT` 仅传给该次子进程，全局 `config.toml` 不会改写；仅 Kimi CLI 2.9.0 及以上、`type=kimi` 且思考启用时支持任务级覆盖。旧记忆中的档位无法隔离时会忽略并提示；显式请求有效档位但无法隔离时返回 `EFFORT_ISOLATION_UNSUPPORTED`。显式使用 `--effort default` 可沿用模型或会话默认。历史会话缺少思考状态记录时会提示无法确认。
 
 ## 环境体检
 
 遇到 CLI 异常、登录态或本地模型问题时运行：
 
 ```bash
-bash /Users/Chester/.gemini/config/plugins/kimi-collaborator/scripts/doctor.sh
+bash scripts/doctor.sh
 ```

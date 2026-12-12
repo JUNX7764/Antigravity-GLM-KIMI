@@ -32,7 +32,7 @@ const write = (name, text) => {
 };
 
 // ---------------------------------------------------------------------------
-// 1. 思考档位：解析 + 安全局部更新 config.toml
+// 1. 思考档位：解析 + 纯文本变换（不写共享配置）
 // ---------------------------------------------------------------------------
 
 const CONFIG = `# 回归夹具：注释必须原样保留
@@ -68,63 +68,21 @@ test('parseKimiConfig 保留 [thinking].effort 读取能力', () => {
   assert.deepEqual(lib.findModel(config, 'MiniMax/MiniMax-M4').supportEfforts, []);
 });
 
-test('setConfigThinkingEffort 只改 [thinking].effort 一行，其余逐字保留', () => {
-  const configPath = write('update-existing.toml', CONFIG);
-  const result = lib.setConfigThinkingEffort('max', configPath, { supportEfforts: ['low', 'high', 'max'] });
-  assert.deepEqual({ ok: result.ok, changed: result.changed, effort: result.effort }, { ok: true, changed: true, effort: 'max' });
-  const text = fs.readFileSync(configPath, 'utf8');
-  assert.equal(text, CONFIG.replace('effort = "high"   # 全局当前档位', 'effort = "max"   # 全局当前档位'));
-  assert.equal(lib.readConfigThinkingEffort(configPath), 'max');
-  assert.equal(fs.existsSync(`${configPath}.lock`), false, '锁文件必须释放');
-  // 幂等：同值再写一次不产生改动
-  const again = lib.setConfigThinkingEffort('max', configPath, { supportEfforts: ['low', 'high', 'max'] });
-  assert.equal(again.changed, false);
-  assert.equal(fs.readFileSync(configPath, 'utf8'), text);
+test('档位能力检查区分版本、线路及配置', () => {
+  const config = { thinking: { enabled: true }, thinkingEffort: 'high' };
+  const model = { providerType: 'kimi', supportEfforts: ['low', 'high'] };
+  assert.equal(lib.effortIsolationReason({ config, model, version: '2.9.0' }), null);
+  assert.ok(lib.effortIsolationReason({ config, model, version: '2.8.9' }));
+  assert.ok(lib.effortIsolationReason({ config, model: { providerType: 'openai' }, version: '2.9.0' }));
+  assert.ok(lib.effortIsolationReason({ config: { thinking: { enabled: false } }, model, version: '2.9.0' }));
+  assert.equal(lib.setConfigThinkingEffort, undefined);
+  assert.equal(lib.applyThinkingEffort, undefined);
 });
 
-test('setConfigThinkingEffort 拒绝非法值、空值与不支持的模型，绝不触碰文件', () => {
-  const configPath = write('update-reject.toml', CONFIG);
-  const before = fs.readFileSync(configPath, 'utf8');
-  const cases = [
-    ['', ['low', 'high', 'max'], 'empty'],
-    [undefined, ['low', 'high', 'max'], 'empty'],
-    ['ultra', ['low', 'high', 'max'], 'not-allowed'],
-    ['high', [], 'unsupported-model'],
-    ['high', undefined, 'unsupported-model'],
-    ['high" ]\neffort = "low', ['low', 'high', 'max'], 'empty'],
-  ];
-  for (const [effort, supportEfforts, reason] of cases) {
-    const result = lib.setConfigThinkingEffort(effort, configPath, { supportEfforts });
-    assert.equal(result.ok, false, `${String(effort)} 应被拒绝`);
-    assert.equal(result.changed, false);
-    assert.equal(result.reason, reason, `${String(effort)} 的拒绝原因`);
-  }
-  assert.equal(fs.readFileSync(configPath, 'utf8'), before);
-  assert.equal(lib.setConfigThinkingEffort('high', path.join(temp, 'missing.toml'), { supportEfforts: ['high'] }).reason, 'missing-config');
-});
-
-test('setConfigThinkingEffort 在没有 [thinking] 段时安全追加', () => {
-  // 文件顶部是根级键值对：顶部插入会把它们吞进 [thinking]，必须改为末尾追加
-  const withRootKeys = write('append-root.toml', 'default_model = "kimi-code/k3"\n\n[models."kimi-code/k3"]\nmodel = "k3"\n');
-  assert.equal(lib.setConfigThinkingEffort('low', withRootKeys, { supportEfforts: ['low', 'high'] }).changed, true);
-  const appended = lib.parseKimiConfig({ configPath: withRootKeys });
-  assert.equal(appended.defaultModel, 'kimi-code/k3');
-  assert.equal(appended.thinkingEffort, 'low');
-  assert.equal(appended.models.length, 1);
-
-  // 文件第一个有效行就是表头：顶部追加是安全的
-  const tableFirst = write('append-top.toml', '# 只有注释\n[models."kimi-code/k3"]\nmodel = "k3"\n');
-  assert.equal(lib.setConfigThinkingEffort('high', tableFirst, { supportEfforts: ['low', 'high'] }).changed, true);
-  const text = fs.readFileSync(tableFirst, 'utf8');
-  assert.ok(text.startsWith('[thinking]\nenabled = true\neffort = "high"\n\n'), text.slice(0, 80));
-  assert.equal(lib.parseKimiConfig({ configPath: tableFirst }).defaultModel, null);
-
-  // 段存在但没有 effort 行：紧跟表头插入
-  const noEffort = write('append-in-section.toml', '[thinking]\nenabled = true\n\n[models."kimi-code/k3"]\nmodel = "k3"\n');
-  assert.equal(lib.setConfigThinkingEffort('low', noEffort, { supportEfforts: ['low'] }).changed, true);
-  const parsed = lib.parseKimiConfig({ configPath: noEffort });
-  assert.equal(parsed.thinking.enabled, true);
-  assert.equal(parsed.thinkingEffort, 'low');
+test('思考档位拒绝非法或不支持值', () => {
+  const model = { supportEfforts: ['low', 'high', 'max'] };
+  for (const effort of ['', undefined, 'ultra', 'high" ]\neffort = "low']) assert.equal(lib.resolveEffort(effort, model), null);
+  assert.equal(lib.resolveEffort('high', model), 'high');
 });
 
 test('工作区记忆与对话绑定支持保存 effort（缺省兼容、显式清除）', () => {
@@ -391,4 +349,23 @@ test('未配置权限时默认为 auto，显式保存的 yolo 仍保留', () => 
   assert.equal(lib.getWorkspaceDefault(status, workspace).permissionMode, 'auto');
   lib.setWorkspaceDefault(status, workspace, { permissionMode: 'yolo' });
   assert.equal(lib.getWorkspaceDefault(status, workspace).permissionMode, 'yolo');
+});
+
+test('历史思考档位按 profile.bind 和 config.update 的先后计算', () => {
+  const dir = path.join(temp, 'thinking-history');
+  fs.mkdirSync(path.join(dir, 'agents/main'), { recursive: true });
+  const wire = path.join(dir, 'agents/main/wire.jsonl');
+  const events = [{ type: 'profile.bind', thinkingEffort: 'high' }, { type: 'config.update', thinkingLevel: 'off' }];
+  fs.writeFileSync(wire, events.map(JSON.stringify).join('\n'));
+  assert.equal(lib.readSessionThinkingEffort(dir), 'off');
+  assert.ok(lib.effortIsolationReason({ config: {}, model: { providerType: 'kimi' }, version: '2.9.0', sessionDir: dir }));
+  fs.appendFileSync(wire, '\n' + JSON.stringify({ type: 'profile.bind', thinkingEffort: 'low' }));
+  assert.equal(lib.readSessionThinkingEffort(dir), 'low');
+});
+
+test('流式事件带空 tool_calls 时保留最终回复', () => {
+  const progress = lib.createRunProgress();
+  lib.applyStreamEvent(progress, { role: 'assistant', content: '最终回复', tool_calls: [] });
+  assert.equal(progress.finalMessage, '最终回复');
+  assert.equal(progress.toolCalls, 0);
 });

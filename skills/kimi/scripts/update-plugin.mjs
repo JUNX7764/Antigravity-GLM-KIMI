@@ -34,8 +34,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { prepareInstall, verifyInstalled } from "../../../scripts/prepare-install.mjs";
 import { fileURLToPath } from "node:url";
-import { isPidAlive, isTable, paths, readJsonSafe, str } from "./kimi-lib.mjs";
+import { isPidAlive, isTable, paths, readJsonSafe, str, withFileLock } from "./kimi-lib.mjs";
 import { checkForUpdate, clearUpdateCache, isVersionNewer, parseSemver, pluginRoot, readPluginManifest, updateConfig } from "./update-check.mjs";
 
 export const PLUGIN_NAME = "kimi-collaborator";
@@ -191,10 +192,8 @@ function normalizeVersion(value) {
 // ---------------------------------------------------------------------------
 
 function createLogger(logFile) {
-  const lines = [];
   const write = (text) => {
     const line = `[${new Date().toISOString()}] ${text}`;
-    lines.push(line);
     try {
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
       fs.appendFileSync(logFile, `${line}\n`);
@@ -202,7 +201,7 @@ function createLogger(logFile) {
       // 日志写不进去不影响升级本身
     }
   };
-  return { write, lines };
+  return { write };
 }
 
 function runCommand(bin, args, { cwd, log, env }) {
@@ -234,22 +233,24 @@ export async function runUpdate(options = {}) {
   const stateHome = options.stateHome || paths().stateHome;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const root = options.pluginRoot || pluginRoot();
-  const installDir = str(env.KIMI_PLUGIN_INSTALL_DIR).trim() || DEFAULT_INSTALL_DIR;
+  const installDir = str(env.KIMI_PLUGIN_INSTALL_DIR) || DEFAULT_INSTALL_DIR;
   const agyBin = str(env.KIMI_UPDATE_AGY_BIN).trim() || "agy";
   const fromVersion = readPluginManifest(root)?.version || "";
-
-  const existing = readUpdateStatus(stateHome);
-  // 防并发：别的升级进程还活着就直接拒绝，连状态文件都不碰
-  if (existing.status === "running" && Number.isInteger(existing.pid) && existing.pid > 0 && existing.pid !== process.pid && isPidAlive(existing.pid)) {
-    return { ...existing, refused: true, error: "已有升级进程正在运行" };
-  }
 
   const logFile = path.join(stateHome, LOG_DIR_NAME, `update-${Date.now()}.log`);
   const log = createLogger(logFile);
   const startedAt = Date.now();
   const targetVersion = normalizeVersion(options.targetVersion);
   const base = { status: "running", stage: "preparing", message: "准备升级环境…", fromVersion, targetVersion, pid: process.pid, startedAt, finishedAt: null, error: "", logFile };
-  let state = writeUpdateStatus(base, stateHome);
+  // 与侧车发布子进程 PID 共用启动锁，避免父进程较晚写入 preparing 覆盖下载进度。
+  let state = withFileLock(updateStatusFile(stateHome) + ".lock", () => {
+    const existing = readUpdateStatus(stateHome);
+    if (isUpdateRunning(existing) && (existing.pid !== process.pid || existing.logFile)) {
+      return { ...existing, refused: true, error: "已有升级进程正在运行" };
+    }
+    return writeUpdateStatus(base, stateHome);
+  });
+  if (state.refused) return state;
   const setStage = (stage, message, patch = {}) => {
     state = writeUpdateStatus({ ...base, ...state, status: "running", stage, message, ...patch }, stateHome);
     log.write(`[${stage}] ${message}`);
@@ -262,17 +263,30 @@ export async function runUpdate(options = {}) {
   const hadInstallDir = fs.existsSync(installDir);
   let installTouched = false;
 
+  const cleanup = () => {
+    if (!tmpRoot) return;
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch (error) {
+      log.write(`临时目录清理失败：${error.message}`);
+    }
+  };
+
   const fail = (error) => {
-    const message = error instanceof Error ? error.message : String(error ?? "未知错误");
+    let message = error instanceof Error ? error.message : String(error ?? "未知错误");
     log.write(`[failed] ${message}`);
-    // 回滚：安装目录被改动过就尽量还原成升级前的样子
-    if (backupDir) {
+    // 备份中断时原目录尚未动过。回滚失败时保留完整备份，供手动恢复。
+    let keepBackup = false;
+    if (installTouched && backupDir) {
       try {
         fs.rmSync(installDir, { recursive: true, force: true });
-        fs.cpSync(backupDir, installDir, { recursive: true });
+        fs.cpSync(backupDir, installDir, { recursive: true, verbatimSymlinks: true });
         log.write(`已回滚旧插件到 ${installDir}`);
       } catch (rollbackError) {
-        log.write(`回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
+        keepBackup = true;
+        const detail = `回滚失败：${rollbackError.message}。旧插件备份保留在 ${backupDir}`;
+        message += `。 ${detail}`;
+        log.write(detail);
       }
     } else if (installTouched && !hadInstallDir) {
       try {
@@ -281,13 +295,7 @@ export async function runUpdate(options = {}) {
         // 升级前本来就没有安装目录，删不掉也无妨
       }
     }
-    if (tmpRoot) {
-      try {
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
-      } catch {
-        // 临时目录留给系统清理
-      }
-    }
+    if (!keepBackup) cleanup();
     return writeUpdateStatus({ ...base, ...state, status: "failed", stage: "failed", message: "升级失败", error: message, finishedAt: Date.now() }, stateHome);
   };
 
@@ -329,21 +337,26 @@ export async function runUpdate(options = {}) {
     if (!isTable(manifest)) throw new Error("安装包里的 plugin.json 不是合法 JSON");
     if (str(manifest.name) !== PLUGIN_NAME) throw new Error(`安装包里的插件名不是 ${PLUGIN_NAME}：${str(manifest.name) || "缺失"}`);
     if (normalizeVersion(manifest.version) !== targetVersion) throw new Error(`安装包里的版本 v${str(manifest.version)} 与目标版本 v${targetVersion} 不一致`);
-    runCommand(agyBin, ["plugin", "validate", "--strict", pluginDir], { log, env });
+    const preparedDir = path.join(tmpRoot, "prepared");
+    prepareInstall(pluginDir, preparedDir, installDir);
+    runCommand(agyBin, ["plugin", "validate", "--strict", preparedDir], { log, env });
 
     setStage("installing", "正在安装并启用插件…");
     if (hadInstallDir) {
-      backupDir = path.join(tmpRoot, "backup");
-      fs.cpSync(installDir, backupDir, { recursive: true });
+      const dest = path.join(tmpRoot, "backup");
+      fs.cpSync(installDir, dest, { recursive: true, verbatimSymlinks: true });
+      backupDir = dest;
       log.write(`已备份旧插件到 ${backupDir}`);
     }
     installTouched = true;
-    runCommand(agyBin, ["plugin", "install", pluginDir], { log, env });
+    runCommand(agyBin, ["plugin", "install", preparedDir], { log, env });
+    verifyInstalled(preparedDir, installDir);
+    runCommand(agyBin, ["plugin", "validate", "--strict", installDir], { log, env });
     runCommand(agyBin, ["plugin", "enable", PLUGIN_NAME], { log, env });
 
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-    tmpRoot = "";
-    backupDir = "";
+    // 安装和启用均成功后，清理临时文件失败不应触发回滚。
+    installTouched = false;
+    cleanup();
     // 旧缓存里的「有更新」结论已经过期，升级完必须清掉
     clearUpdateCache(stateHome);
     log.write(`升级完成：v${fromVersion} → v${targetVersion}`);
