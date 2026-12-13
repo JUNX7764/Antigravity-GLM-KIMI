@@ -15,7 +15,7 @@ const effortModel = 'kimi-code/k3-effort';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 before(async () => {
-  temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-'));
+  temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-')));
   home = path.join(temp, 'home'); state = path.join(temp, 'state');
   current = path.join(temp, 'current'); other = path.join(temp, 'other');
   for (const dir of [home, state, current, other]) fs.mkdirSync(dir, { recursive: true });
