@@ -18,11 +18,13 @@ test('安装入口为实际路径生成命令，隔离源码并验证真正安�
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-install-test-'));
   try {
     const source = path.join(temp, 'source');
+    const sourceAlias = path.join(temp, 'source-alias');
     const dest = path.join(temp, "用户 空格 '$`!", 'kimi-collaborator');
     const binDir = path.join(temp, 'bin');
     const log = path.join(temp, 'calls');
     fs.mkdirSync(binDir);
     fs.mkdirSync(source);
+    fs.symlinkSync(source, sourceAlias, 'dir');
     for (const name of fs.readdirSync(root)) {
       if (!['.git', '.tmp', 'node_modules'].includes(name)) fs.cpSync(path.join(root, name), path.join(source, name), { recursive: true, filter: (p) => !['.git', '.tmp', 'node_modules'].includes(path.basename(p)) });
     }
@@ -34,7 +36,7 @@ test('安装入口为实际路径生成命令，隔离源码并验证真正安�
     const original = fs.readFileSync(skill, 'utf8');
     const agy = path.join(binDir, 'agy');
     fs.writeFileSync(agy, `#!/usr/bin/env node\nconst fs=require('fs'); const a=process.argv.slice(2); fs.appendFileSync(process.env.FAKE_LOG,JSON.stringify(a)+'\\n'); if(a[1]==='install') fs.cpSync(a[2],process.env.KIMI_PLUGIN_INSTALL_DIR,{recursive:true});\n`, { mode: 0o755 });
-    const run = spawnSync('bash', [path.join(source, 'scripts/install.sh')], { encoding: 'utf8', env: { ...process.env, KIMI_PLUGIN_INSTALL_DIR: dest, KIMI_UPDATE_AGY_BIN: agy, FAKE_LOG: log } });
+    const run = spawnSync('bash', [path.join(sourceAlias, 'scripts/install.sh')], { encoding: 'utf8', env: { ...process.env, KIMI_PLUGIN_INSTALL_DIR: dest, KIMI_UPDATE_AGY_BIN: agy, FAKE_LOG: log } });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(fs.readFileSync(skill, 'utf8'), original);
     const actual = fs.readFileSync(path.join(dest, 'skills/kimi/SKILL.md'), 'utf8');
