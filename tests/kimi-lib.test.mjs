@@ -388,3 +388,24 @@ test('任务副本只改思考档位及指定模型默认值，兼容常用 TOML
   assert.throws(() => lib.taskConfigText(CONFIG, name, 'bogus'));
   assert.throws(() => lib.taskConfigText(CONFIG.replace('enabled = true', 'enabled = false'), name, 'low'));
 });
+
+test('Git 任务摘要识别首次提交；缺少基线 HEAD 的旧状态不把已有文件计入任务', () => {
+  const repo = path.join(temp, 'git-first-commit');
+  const project = path.join(repo, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git('init', '-q');
+  const before = lib.gitSnapshot(project);
+  assert.equal(before.head, null);
+  fs.writeFileSync(path.join(repo, 'outside.txt'), 'outside');
+  fs.writeFileSync(path.join(project, '新 文件.txt'), 'inside');
+  git('add', '.');
+  git('commit', '-qm', 'first');
+  const after = lib.gitSnapshot(project);
+  assert.deepEqual(lib.summarizeRunGit(project, before, after).changedFiles, ['新 文件.txt']);
+  assert.deepEqual(lib.summarizeRunGit(project, { statusBefore: '' }, after).changedFiles, []);
+  assert.deepEqual(lib.finalizeOrphan({ workspace: project, git: { ...before, statusBefore: '' } }).git.changedFiles, ['新 文件.txt']);
+});
