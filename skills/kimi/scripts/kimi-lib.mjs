@@ -980,16 +980,16 @@ export function findSession(sessionId, opts = {}) {
 // ---------------------------------------------------------------------------
 
 /** 逐行读取文件；fromEndBytes 给定时只读文件尾部，并丢弃起点处的残行。 */
-function* iterLines(file, { fromEndBytes = null } = {}) {
+export function* iterLines(file, { fromEndBytes = null, startOffset = 0, endOffset = Infinity } = {}) {
   const fd = fs.openSync(file, "r");
   try {
-    const size = fs.fstatSync(fd).size;
-    const start = fromEndBytes && size > fromEndBytes ? size - fromEndBytes : 0;
+    const size = Math.min(fs.fstatSync(fd).size, endOffset);
+    const start = fromEndBytes && size > fromEndBytes ? size - fromEndBytes : startOffset;
     const decoder = new StringDecoder("utf8");
     const buffer = Buffer.allocUnsafe(512 * 1024);
     let rest = "";
     let pos = start;
-    let skipPartial = start > 0;
+    let skipPartial = !!fromEndBytes && start > 0;
     while (pos < size) {
       const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
       if (read <= 0) break;
@@ -1067,7 +1067,7 @@ function stripInjectedBlocks(text) {
  * 取 turn.prompt.input 里的用户正文：
  * 跳过 meta.source 含 hook 的注入项（钩子注入块常排在第一项），并剥离残留的注入块与系统提醒块。
  */
-function userInputText(input) {
+export function userInputText(input) {
   if (typeof input === "string") return stripInjectedBlocks(input).trim();
   if (!Array.isArray(input)) return "";
   return input

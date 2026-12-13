@@ -1462,3 +1462,168 @@ test('CLI 原地升级后重新获取档位能力，保留尚未应用的模型�
   assert.equal(await page.isChecked('#effort input[value="xhigh"]'), true);
   assert.equal(await page.isEnabled('#apply'), true);
 });
+
+function activityFixture(id) {
+  const convId = 'conv-' + id;
+  const file = path.join(home, 'sessions', 'fixtures', id, 'agents/main/wire.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const start = Date.now() - 30000;
+  const prompt = '# 任务书：检查帮助页面\n\n## 目标\n- **保留导航**\n- `/' + '长路径'.repeat(600) + '`\n最后一行 <img src=x>';
+  const run = liveRun(id, convId, {
+    sessionId: id, startedAt: start, logs: [{ kind: 'tool', text: 'Read help.html' }, { kind: 'stderr', text: '示例日志' }],
+  });
+  writeState((s) => {
+    s.conversations[convId] = { workspace: current, model, sessionId: id };
+    s.runs = { [id]: run };
+    s.activeRun = run;
+    s.lastRun = null;
+  });
+  let time = start + 10;
+  const append = (...items) => fs.appendFileSync(file, items.map((item) => {
+    const row = item.type.startsWith('turn.') || item.type === 'prompt.steered'
+      ? item : { type: 'context.append_loop_event', event: { ...(item.type === 'tool.result' ? {} : { turnId: '1' }), ...item } };
+    return JSON.stringify({ time: time++, ...row }) + '\n';
+  }).join(''));
+  const say = (text) => ({ type: 'content.part', part: { type: 'text', text } });
+  const call = (toolCallId, name, args) => ({ type: 'tool.call', toolCallId, name, args });
+  const result = (toolCallId, output, isError = false) => ({ type: 'tool.result', toolCallId, result: { output, isError, durationMs: 20 } });
+  append(
+    { type: 'turn.prompt', time: start - 100, turnId: 0, origin: { kind: 'user' }, input: '历史问题' },
+    { ...say('历史答复'), turnId: '0' },
+    { type: 'turn.ended', time: start - 50, turnId: 0, reason: 'completed' },
+    { type: 'turn.prompt', turnId: 1, origin: { kind: 'user' }, input: [
+      { type: 'text', text: '注入噪音', meta: { source: 'prompt hook' } },
+      { type: 'text', text: '<system-reminder>系统提示</system-reminder>' + prompt },
+    ] },
+    { type: 'content.part', part: { type: 'think', text: '不展示的内容' } },
+    say('我先检查导航。'), call('r', 'Read', { path: '/docs/help.html' }),
+    call('b', 'Bash', { command: 'node check.js' }), result('b', '导航不存在', true),
+    result('r', '内部文件全文'),
+  );
+  const route = '/api/session-preview?' + new URLSearchParams({ id, view: 'activity', workspace: current, convId });
+  return { route, file, prompt, append, call, result, say };
+}
+
+test('协作记录按实际顺序配对并行工具、追问和子 Agent 回信，不混入思考、注入块或普通文件内容', async () => {
+  const { route, prompt, append, call, result, say, file } = activityFixture('activity');
+  const first = (await api(route)).data;
+  assert.equal(first.delegated, true);
+  assert.equal(first.rounds.length, 2);
+  assert.equal(first.events[0].text, prompt);
+  assert.deepEqual(first.events.map((e) => e.type), ['prompt', 'assistant', 'tool', 'tool']);
+  assert.deepEqual(first.events.slice(-2).map((e) => e.status), ['done', 'error']);
+  assert.equal(first.events.at(-1).error, '导航不存在');
+  assert.doesNotMatch(JSON.stringify(first), /注入噪音|系统提示|不展示的内容|内部文件全文/);
+  assert.equal((await api(route + '&version=' + first.version)).data.unchanged, true);
+  assert.equal((await api(route.replace('conv-activity', 'conv-stranger'))).status, 400);
+  assert.equal((await api(route.replace('id=activity', 'id=other'))).status, 400);
+  const earlier = (await api(route + '&turnId=0')).data;
+  assert.equal(earlier.delegated, false);
+  assert.deepEqual(earlier.events.map((e) => e.text), ['历史问题', '历史答复']);
+  assert.equal((await api(route + '&turnId=unknown')).status, 400);
+  append(
+    call('a', 'Agent', { subagent_type: 'reviewer', prompt: '复核链接' }),
+    call('q', 'AskUserQuestion', { questions: [{ question: '保留原入口吗？', options: [{ label: '保留' }] }] }),
+    result('q', '保留'), result('a', [{ type: 'text', text: '已复核' }]),
+    { type: 'prompt.steered', content: [{ type: 'text', text: '先看移动端' }] },
+    call('bg', 'Agent', { run_in_background: true, prompt: '继续检查' }), result('bg', '任务已启动'),
+    say('入口已保留。'), { type: 'turn.ended', turnId: 1, reason: 'completed' },
+  );
+  const next = (await api(route + '&version=' + first.version)).data;
+  assert.equal(next.reason, 'completed');
+  assert.deepEqual(next.events.slice(4, 9).map((e) => [e.type, e.peer, e.text]), [
+    ['request', 'reviewer', '复核链接'], ['request', '用户', '保留原入口吗？\n保留'],
+    ['response', '用户', '保留'], ['response', 'reviewer', '已复核'], ['steer', undefined, '先看移动端'],
+  ]);
+  assert.equal(next.events.at(-2).receipt, true);
+  assert.equal(next.events.at(-1).text, '入口已保留。');
+  fs.appendFileSync(file, '{"type":"turn.prompt","turnId":2,');
+  assert.equal((await api(route)).data.rounds.length, 2);
+  fs.appendFileSync(file, '"origin":{"kind":"user"},"input":"第三轮"}\n');
+  const third = (await api(route)).data;
+  assert.equal(third.rounds.length, 3);
+  assert.equal(third.delegated, false);
+  assert.equal(third.events[0].text, '第三轮');
+});
+
+test('任务页右侧派活、左侧回复，窄屏展开不溢出，实时更新保留展开状态，回看历史独立于绑定', browserOnly, async (t) => {
+  const { append, say } = activityFixture('activity-ui');
+  const page = await consolePage(t, 'activity-ui');
+  await page.setViewportSize({ width: 320, height: 780 });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base);
+  await page.click('#tab-task');
+  const prompt = page.locator('#conversation [data-kind="prompt"]');
+  const assistant = page.locator('#conversation [data-kind="assistant"]').first();
+  await prompt.waitFor();
+  assert.ok((await prompt.locator('.activity-mark').boundingBox()).x > 250);
+  assert.ok((await assistant.locator('.activity-mark').boundingBox()).x < 50);
+  assert.match(await prompt.innerText(), /Antigravity/);
+  assert.doesNotMatch(await prompt.innerText(), /最后一行/);
+  await prompt.locator('summary').click();
+  await prompt.getByText(/最后一行/).waitFor();
+  assert.equal(await prompt.locator('img').count(), 0);
+  assert.equal(await prompt.locator('li strong').textContent(), '保留导航');
+  assert.equal(await page.evaluate(() => document.querySelector('#main').scrollWidth), 320);
+  append(say('已经找到入口。'));
+  await page.getByText('已经找到入口。').waitFor();
+  assert.equal(await prompt.locator('details').getAttribute('open'), '');
+  await prompt.locator('summary').click();
+  await page.locator('.action-group > summary').click();
+  await page.locator('.action-line').last().locator('summary').click();
+  await page.getByText('导航不存在').waitFor();
+  await page.locator('[name="activityScope"][value="chat"]').click();
+  assert.equal(await page.locator('#conversation .action-group').count(), 0);
+  await page.locator('[name="activityScope"][value="tools"]').click();
+  assert.equal(await page.locator('#conversation .message').count(), 0);
+  assert.equal(await page.locator('#conversation .action-line').count(), 2);
+  await page.locator('[name="activityScope"][value="all"]').click();
+  await page.selectOption('#activityRound', '0');
+  await page.getByText('历史答复').waitFor();
+  assert.doesNotMatch(await page.innerText('#conversation'), /Antigravity|检查导航/);
+  append(say('导航已更新。'), { type: 'turn.ended', turnId: 1, reason: 'completed' });
+  writeState((s) => {
+    const run = s.runs['activity-ui'];
+    Object.assign(run, { status: 'done', finishedAt: Date.now(), git: { changedFiles: ['help.html'] } });
+    s.lastRun = run;
+    s.activeRun = null;
+  });
+  await page.waitForFunction(() => document.querySelector('#stop').hidden);
+  assert.equal(await page.inputValue('#activityRound'), '0');
+  await page.selectOption('#activityRound', '');
+  await page.getByText('最终回复').waitFor();
+  assert.match(await page.innerText('#conversation'), /本轮改动 1 个文件/);
+  assert.equal(await page.locator('#taskLogs').getAttribute('open'), null);
+  await page.click('#taskLogs summary');
+  await page.locator('[name="logScope"][value="error"]').click();
+  assert.equal(await page.innerText('#logList'), '示例日志');
+  assert.deepEqual(errors, []);
+});
+
+test('协作记录长轮次保留中间问答，子任务在操作筛选里计一次，切回全部不重复', browserOnly, async (t) => {
+  const { append, say, call, result } = activityFixture('activity-roles');
+  append(
+    say('准备复查'), call('a', 'Agent', { subagent_type: '审查 Agent', prompt: '请复查' }),
+    result('a', '检查通过'), say('正在确认'), call('q', 'AskUserQuestion', { questions: [{ question: '保留吗？' }] }),
+    result('q', '确定保留'), say('已完成'), { type: 'turn.ended', turnId: 1, reason: 'completed' },
+  );
+  const page = await consolePage(t, 'activity-roles');
+  await page.goto(base);
+  await page.click('#tab-task');
+  const box = page.locator('#conversation');
+  await box.locator('.earlier-events > summary').click();
+  await box.getByText('检查通过').waitFor();
+  assert.equal(await box.locator('[data-kind="response"] .activity-mark').first().innerText(), '审');
+  assert.equal(await box.locator('[data-kind="response"] .activity-mark').last().innerText(), '答');
+  await page.locator('[name="activityScope"][value="chat"]').click();
+  assert.equal(await box.getByText('请复查').count(), 1);
+  assert.equal(await box.locator('.action-line').count(), 0);
+  await page.locator('[name="activityScope"][value="tools"]').click();
+  assert.equal(await box.locator('.action-line').count(), 4);
+  assert.match(await box.innerText(), /派发子任务/);
+  assert.match(await box.innerText(), /向用户提问/);
+  await page.locator('[name="activityScope"][value="all"]').click();
+  assert.equal(await box.getByText('请复查').count(), 1);
+  assert.equal(await box.getByText('检查通过').count(), 1);
+});

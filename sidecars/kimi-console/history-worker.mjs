@@ -5,6 +5,7 @@ import { parentPort } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
+import { readActivity } from './activity.mjs';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
 
 const metadata = new Map();
@@ -69,6 +70,21 @@ function list(p) {
 function preview(p) {
   const id = String(p.id || '').trim();
   if (!lib.isValidSessionId(id)) throw new Error('会话 ID 不合法');
+  if (p.view === 'activity') {
+    const state = lib.readStatus(), wanted = convId(p);
+    const binding = lib.getConversation(state, wanted);
+    const workspace = binding?.workspace || p.workspace;
+    const matches = (r) => lib.sameDir(r.workspace, workspace) && lib.belongsToConv(r, wanted);
+    const current = lib.activeRuns(state).filter(matches).sort((a, b) => b.startedAt - a.startedAt)[0];
+    const expected = current?.sessionId || binding?.sessionId || (!binding && lib.latestFinishedRun(state, matches)?.sessionId);
+    if (id !== expected) throw new Error('当前会话已变更，请刷新后重试');
+    const runs = [...Object.values(state.runs), state.activeRun, state.lastRun]
+      .filter((r) => r?.sessionId === id && matches(r));
+    // A new session can already have a wire file before it appears in the CLI list.
+    const dir = lib.findSessionDir(id) || snapshot?.sessions.find((s) => s.id === id)?.sessionDir;
+    if (!dir) throw new Error('尚未找到该会话的本地记录');
+    return { ok: true, id, ...readActivity(dir, p.turnId, runs, p.version) };
+  }
   const session = lib.findSession(id, { timeoutMs: 3000 });
   if (!session) throw new Error('找不到所选历史会话');
   const dir = session.sessionDir || lib.findSessionDir(id);

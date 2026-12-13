@@ -37,7 +37,6 @@ const state = {
   diff: null,
   diffExpanded: false,
   health: null,
-  conversationId: '',
   conversationRequest: 0,
   previewRequest: 0,
   update: { info: null, baselineVersion: '', lastState: null, upgradeFrom: '', pollTimer: 0, request: 0 },
@@ -170,6 +169,7 @@ function selectTab(name, focus = false) {
     panel.hidden = !selected;
     if (selected && focus) tab.focus();
   }
+  if (name === 'task') updateLatest();
   if (name === 'diff' && !state.diff) loadDiff().catch((e) => notice(e.message, 'error'));
 }
 
@@ -668,8 +668,12 @@ function inLogScope(kind, scope) {
 
 function renderLogs(run) {
   const logs = (Array.isArray(run?.logs) ? run.logs : []).map(logEntry);
-  $('logs').textContent = logs.map((l) => l.text).join('\n') || '暂无日志';
+  $('taskLogs').hidden = !logs.length || !!activity.turnId;
+  $('logCount').textContent = '最近 ' + logs.length + ' 条';
   const scope = state.logScope;
+  const signature = JSON.stringify([scope, logs]);
+  if ($('logList').contentSignature === signature) return;
+  $('logList').contentSignature = signature;
   const rows = logs.filter((l) => inLogScope(l.kind, scope)).map((l) => {
     const row = el('span', 'log-line', l.text);
     row.dataset.kind = l.kind;
@@ -718,8 +722,8 @@ function paintRun(data) {
   $('runDiagnostics').hidden = diagnostics.length === 0;
   $('runDiagnosticsText').textContent = diagnostics.join('\n');
   $('runDiagnosticsText').style.whiteSpace = 'pre-wrap';
-  renderLogs(run);
 }
+
 
 /* ------------------------------------------------------------------ 对话 */
 
@@ -743,7 +747,7 @@ function renderTurns(box, data) {
   if (!turns.length) nodes.push(el('p', 'hint', '这个会话还没有可展示的问答记录。'));
   for (const turn of turns) {
     const wrap = el('div', 'turn');
-    wrap.append(turnBlock('用户', turn.user, false));
+    wrap.append(turnBlock('发起方', turn.user, false));
     if (Array.isArray(turn.tools) && turn.tools.length) {
       const tools = el('div', 'turn-tools');
       for (const tool of turn.tools) tools.append(el('span', 'tag', tool?.detail ? `${tool.name} ${tool.detail}` : (tool?.name || '工具')));
@@ -755,21 +759,398 @@ function renderTurns(box, data) {
   clear(box).append(...nodes);
 }
 
-async function loadConversation(sessionId) {
-  const box = $('conversation');
-  const request = ++state.conversationRequest;
-  if (!sessionId) {
-    clear(box).append(el('p', 'hint', '绑定或运行到 Kimi 会话后，这里会显示最近几轮问答。'));
-    return;
+/* --------------------------------------------------------------- 协作记录 */
+
+// Keep the history picker independent of the binding form. Empty turnId follows the latest turn.
+const activity = { data: null, turnId: '', scope: 'all', loading: false, runId: '', session: '' };
+
+function eventTime(value) {
+  const time = el('time');
+  if (!value) return time;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return time;
+  time.dateTime = date.toISOString();
+  time.title = date.toLocaleString('zh-CN');
+  time.textContent = date.toLocaleTimeString('zh-CN', { hour12: false });
+  if (date.toDateString() !== new Date().toDateString()) {
+    time.textContent = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + time.textContent;
   }
-  clear(box).append(el('p', 'hint', '正在读取对话…'));
+  return time;
+}
+
+// Only format text nodes. Never interpret HTML, embedded images or commands from a session.
+function messageBody(text) {
+  const body = el('div', 'message-body');
+  let code = null, list = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      if (code) code = null;
+      else { code = el('pre', 'pre'); body.append(code); }
+      list = null;
+      continue;
+    }
+    if (code) { code.append(line + '\n'); continue; }
+    if (!line.trim()) { list = null; continue; }
+    if (/^\s*---+\s*$/.test(line)) { list = null; body.append(el('hr')); continue; }
+    const item = /^\s*([-*+]\s+|\d+[.)]\s+)/.exec(line);
+    const heading = /^#{1,6}\s+/.test(line);
+    const row = el(item ? 'li' : 'p', heading ? 'message-heading' : '');
+    if (item) {
+      const tag = /\d/.test(item[1]) ? 'ol' : 'ul';
+      if (list?.localName !== tag) {
+        list = el(tag);
+        if (tag === 'ol') list.start = Number.parseInt(item[1], 10);
+        body.append(list);
+      }
+      list.append(row);
+    } else {
+      list = null;
+      body.append(row);
+    }
+    const content = line.slice(item?.[0].length || 0).replace(/^#{1,6}\s+/, '');
+    for (const part of content.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)) {
+      if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) row.append(el('code', '', part.slice(1, -1)));
+      else if (part.length > 4 && part.startsWith('**') && part.endsWith('**')) row.append(el('strong', '', part.slice(2, -2)));
+      else row.append(part);
+    }
+  }
+  return body;
+}
+
+function messagePreview(text, limit) {
+  const first = text.trim().split(/\n\s*\n|\n(?=#+ |[-*] |\d+[.)] )/, 1)[0];
+  const sample = first.replace(/^#{1,6}\s+/, '').replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim();
+  return sample.slice(0, limit) + (sample.length > limit ? '…' : '');
+}
+
+function eventRole(event, delegated) {
+  const sender = delegated ? 'Antigravity' : '发起方';
+  switch (event.type) {
+    case 'prompt': return [delegated ? 'A' : '问', sender];
+    case 'steer': return ['问', '补充消息'];
+    case 'notification': return ['·', '后台任务通知', 'Kimi'];
+    case 'request': return ['K', 'Kimi', event.peer];
+    case 'response': {
+      if (event.receipt) return ['·', '调用结果', 'Kimi'];
+      const initial = event.peer === '用户' ? '答' : event.peer?.match(/^[\u4e00-\u9fff]/)?.[0] || '子';
+      return [initial, event.peer, 'Kimi'];
+    }
+    default: return ['K', 'Kimi'];
+  }
+}
+
+function messageRow(event, delegated, final) {
+  const [initial, from, to] = eventRole(event, delegated);
+  const row = el('article', 'activity-row message');
+  row.dataset.kind = event.type;
+  const incoming = ['prompt', 'steer', 'response', 'notification'].includes(event.type);
+  if (incoming) row.classList.add('from-peer');
+  const mark = el('span', 'activity-mark', initial);
+  mark.setAttribute('aria-hidden', 'true');
+  const head = el('div', 'message-head');
+  head.append(el('strong', '', from));
+  if (to) head.append(el('span', 'message-arrow', '→'), el('span', '', to));
+  if (final) head.append(el('span', 'message-final', '最终回复'));
+  if (event.status === 'error') head.append(el('span', 'action-error', '失败'));
+  const text = event.text || '';
+  const copyButton = el('button', 'btn btn-quiet btn-icon');
+  copyButton.type = 'button';
+  copyButton.title = event.clipped ? '复制可见内容' : '复制原文';
+  copyButton.setAttribute('aria-label', from + ' · ' + copyButton.title);
+  copyButton.append(el('span', 'copy-icon'));
+  copyButton.addEventListener('click', () => copy(text, '已复制这条消息'));
+  if (incoming) head.prepend(copyButton, eventTime(event.time));
+  else head.append(eventTime(event.time), copyButton);
+  row.append(mark, head);
+  const brief = ['prompt', 'request', 'notification'].includes(event.type);
+  const limit = brief ? 96 : 320;
+  if (text.length > limit || text.split('\n').length > (brief ? 2 : 7)) {
+    const details = el('details', 'message-full');
+    const summary = el('summary');
+    summary.append(el('span', 'message-preview', messagePreview(text, brief ? 85 : 140)),
+      el('span', 'expand-label', brief && delegated && event.type === 'prompt' ? '展开任务书' : '展开全文'),
+      el('span', 'collapse-label', '收起全文'));
+    details.append(summary);
+    details.addEventListener('toggle', () => {
+      if (details.open && !details.querySelector('.message-body')) details.append(messageBody(text));
+    });
+    row.append(details);
+  } else row.append(messageBody(text));
+  if (event.clipped) row.append(el('span', 'hint', '内容过长，仅显示已读取的部分。'));
+  return row;
+}
+
+const actionLabels = {
+  read: '读取', readfile: '读取', edit: '修改', strreplacefile: '修改', write: '写入', writefile: '写入',
+  grep: '搜索', glob: '查找文件', websearch: '搜索网页', fetchurl: '访问网页',
+  bash: '执行命令', shell: '执行命令', todolist: '更新计划', skill: '调用技能',
+  taskoutput: '查看任务输出', taskstop: '停止任务', tasklist: '查看任务',
+  agent: '派发子任务', agentswarm: '批量派活', askuserquestion: '向用户提问',
+};
+
+function actionName(event) {
+  const name = String(event.name).toLowerCase();
+  if (Object.hasOwn(actionLabels, name)) return actionLabels[name];
+  return event.name?.split('__').at(-1) || '调用工具';
+}
+
+function actionTarget(event) {
+  const text = event.text || '';
+  if (event.type === 'request') return event.peer + ' · ' + messagePreview(text, 60);
+  return /^(读取|修改|写入)$/.test(actionName(event)) ? text.split(/[\\/]/).at(-1) : text.split('\n')[0];
+}
+
+function missingResult() {
+  return state.status?.activeRun && !activity.turnId && !activity.data?.fallback ? '等待结果' : '未记录结果';
+}
+
+function actionStatus(event) {
+  const status = event.status === 'error' ? '失败' : event.status === 'done' ? '完成' : missingResult();
+  const label = el('span', 'action-status', status);
+  label.dataset.status = event.status || 'unknown';
+  return label;
+}
+
+function actionDetail(event, includeStatus = false) {
+  const detail = el('div', 'action-detail');
+  const meta = el('div', 'action-meta');
+  meta.append(eventTime(event.time), el('span', '', event.name));
+  if (Number.isFinite(event.durationMs)) meta.append(el('span', '', event.durationMs + ' ms'));
+  if (includeStatus) meta.append(actionStatus(event));
+  detail.append(meta);
+  if (event.text) detail.append(el('code', '', event.text));
+  if (event.error) detail.append(el('p', 'action-error', event.error));
+  return detail;
+}
+
+function actionLine(event) {
+  const line = el('details', 'action-line');
+  const summary = el('summary');
+  summary.append(el('span', '', actionName(event)), el('span', 'action-target', actionTarget(event)), actionStatus(event));
+  line.append(summary, actionDetail(event));
+  return line;
+}
+
+function actionGroup(events) {
+  const group = el('div', 'activity-row actions');
+  const counts = new Map();
+  for (const event of events) {
+    const name = actionName(event);
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const failed = events.filter((e) => e.status === 'error').length;
+  const pending = events.filter((e) => !e.status).length;
+  const details = el('details', 'action-group');
+  const summary = el('summary');
+  const last = events.at(-1);
+  const names = [...counts].map(([label, n]) => {
+    if (n === 1) return label;
+    if (label === '执行命令') return '执行 ' + n + ' 条命令';
+    return label + ' ' + n + ' 次';
+  });
+  const info = el('span', 'action-overview');
+  info.append(el('span', 'action-names', names.join(' · ')));
+  if (failed) info.append(el('span', 'action-error', failed + ' 次失败'));
+  if (pending) info.append(el('span', 'action-wait', pending + ' 次' + missingResult()));
+  const filesOnly = events.every((event) => /^(读取|修改|写入)$/.test(actionName(event)));
+  const files = filesOnly ? [...new Set(events.map(actionTarget).filter(Boolean))] : [];
+  const target = filesOnly ? files.slice(0, 3).join('、') + (files.length > 3 ? ' 等 ' + files.length + ' 个文件' : '')
+    : (events.length > 1 && last.text ? '最近 · ' : '') + actionTarget(last);
+  if (target) info.append(el('span', 'action-target', target));
+  summary.append(info, eventTime(last.time));
+  details.append(summary);
+  if (events.length === 1) {
+    details.append(actionDetail(last, true));
+  } else {
+    const list = el('div', 'action-list');
+    for (const event of events) list.append(actionLine(event));
+    details.append(list);
+  }
+  group.append(details);
+  return group;
+}
+
+// Group adjacent calls only. A message between two calls always stays between them.
+function activityRows(data) {
+  const rows = [];
+  for (const [index, event] of data.events.entries()) {
+    // A delegation is a single tool call in the counter and a two-way exchange in chat.
+    const tool = event.type === 'tool' || (activity.scope === 'tools' && event.type === 'request');
+    if ((tool && activity.scope === 'chat') || (!tool && activity.scope === 'tools')) continue;
+    if (tool && rows.at(-1)?.tool && activity.scope !== 'tools') rows.at(-1).items.push(event);
+    else rows.push({ key: event.type + index, tool, items: [event] });
+  }
+  return rows;
+}
+
+function renderActivity() {
+  const box = $('conversation');
+  const data = activity.data;
+  if (!data) return;
+  const rows = activityRows(data);
+  const previous = new Map([...box.querySelectorAll('[data-row]')].map((node) => [node.dataset.row, node]));
+  const scroller = $('main');
+  const follow = state.tab === 'task' && !activity.turnId && scroller.scrollTop > 0 &&
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 32 && !$('taskLogs').open;
+  const focused = box.contains(document.activeElement) ? document.activeElement : null;
+  const nodes = [];
+  let earlier;
+  const fold = activity.scope === 'all' && rows.length > 6 && rows[0].items[0].type === 'prompt';
+  if (fold) {
+    earlier = el('details', 'earlier-events');
+    const hidden = rows.slice(1, -4).flatMap((r) => r.items);
+    const actions = hidden.filter((e) => e.type === 'tool').length;
+    const failed = hidden.filter((e) => e.status === 'error' && e.type !== 'response').length;
+    const summary = el('summary', '', '此前 ' + (hidden.length - actions) + ' 条消息 · ' + actions + ' 次操作');
+    if (failed) summary.append(el('span', 'action-error', failed + ' 次失败'));
+    earlier.open = box.querySelector('.earlier-events')?.open || false;
+    earlier.append(summary);
+  }
+  for (const [i, row] of rows.entries()) {
+    const event = row.items[0];
+    const final = event.type === 'assistant' && data.events.at(-1) === event && data.reason === 'completed' && !data.clipped;
+    const signature = JSON.stringify([row.items, data.delegated, final, activity.scope, row.tool && !!state.status?.activeRun]);
+    let node = previous.get(row.key);
+    if (node?.contentSignature !== signature) {
+      const old = node;
+      node = row.tool ? (activity.scope === 'tools' ? actionLine(event) : actionGroup(row.items))
+        : messageRow(event, data.delegated, final);
+      node.dataset.row = row.key;
+      node.contentSignature = signature;
+      if (old && box.dataset.scope === activity.scope) {
+        if (old.open) node.open = true;
+        const expanded = old.querySelectorAll('details');
+        node.querySelectorAll('details').forEach((item, n) => { item.open = !!expanded[n]?.open; });
+      }
+    }
+    if (earlier && i > 0 && i < rows.length - 4) {
+      if (i === 1) nodes.push(earlier);
+      if (!earlier.open && !node.closest('.earlier-events') && (node.querySelector('details[open]') || node.contains(focused))) earlier.open = true;
+      earlier.append(node);
+    } else nodes.push(node);
+  }
+  if (!nodes.length) nodes.push(el('p', 'hint', activity.scope === 'tools' ? '这一轮还没有工具操作。' :
+    state.status?.activeRun && !activity.turnId ? '等待 Kimi 写入对话记录…' : '这一轮没有可展示的消息。'));
+  if (data.clipped) nodes.push(el('p', 'hint', '这一轮记录过长，已省略后续内容。'));
+  const run = state.status?.lastRun;
+  if (data.runId && data.runId === run?.runId && run.git?.changedFiles?.length && activity.scope !== 'chat') {
+    const files = el('details', 'activity-files');
+    files.open = !!box.querySelector('.activity-files[open]');
+    files.append(el('summary', '', '本轮改动 ' + run.git.changedFiles.length + ' 个文件'));
+    for (const file of run.git.changedFiles) files.append(el('code', '', file));
+    const diff = el('button', 'btn btn-quiet', '查看工作区 Diff →');
+    diff.type = 'button';
+    diff.addEventListener('click', () => selectTab('diff', true));
+    files.append(diff);
+    nodes.push(files);
+  }
+  box.dataset.scope = activity.scope;
+  box.replaceChildren(...nodes);
+  if (focused?.isConnected) focused.focus({ preventScroll: true });
+  if (follow) scroller.scrollTop = scroller.scrollHeight;
+  updateLatest();
+}
+
+function updateLatest() {
+  const button = $('activityLatest');
+  const label = activity.turnId ? '末尾 ↓' : '最新 ↓';
+  if (button.textContent !== label) button.textContent = label;
+  button.hidden = state.tab !== 'task' || !activity.data || $('conversation').getBoundingClientRect().bottom <= $('main').getBoundingClientRect().bottom + 32;
+}
+
+function showRounds(rounds) {
+  const select = $('activityRound');
+  select.hidden = rounds.length < 2;
+  const choicesKey = JSON.stringify(rounds);
+  if (select.hidden || select.choicesKey === choicesKey) return;
+  select.choicesKey = choicesKey;
+  const choices = rounds.map((round, i) => {
+    const latest = i === rounds.length - 1;
+    const label = '第 ' + (i + 1) + ' 轮' + (latest ? ' · 最新' : ' · ' + messagePreview(round.title || '历史记录', 32));
+    return new Option(label, latest ? '' : round.id);
+  });
+  select.replaceChildren(...choices.reverse());
+  select.value = activity.turnId;
+}
+
+function runFallback(run) {
+  const events = [];
+  for (const log of run?.logs || []) {
+    if (log.kind === 'assistant') events.push({ type: 'assistant', time: log.t, text: log.text });
+    if (log.kind === 'tool' && log.text) {
+      const [name, ...rest] = log.text.split(' ');
+      events.push({ type: 'tool', time: log.t, name, text: rest.join(' ') });
+    }
+  }
+  if (run?.finalMessage) {
+    if (events.at(-1)?.type === 'assistant') events.pop();
+    events.push({ type: 'assistant', text: run.finalMessage, time: run.finishedAt });
+  }
+  return { events, runId: run?.runId, fallback: true };
+}
+
+function activityNote(text) {
+  $('activityNote').textContent = text;
+  $('activityNote').hidden = !text;
+}
+
+function resetActivity(sessionId, runId) {
+  ++state.conversationRequest;
+  Object.assign(activity, { data: null, session: sessionId, runId, turnId: '', loading: false });
+  clear($('activityRound')).hidden = true;
+  $('activityRound').choicesKey = '';
+  $('activityLatest').hidden = true;
+  $('taskLogs').open = false;
+  activityNote('');
+  clear($('conversation')).append(el('p', 'hint', sessionId ? '正在读取协作记录…' :
+    '绑定或运行 Kimi 会话后，这里会显示派活、执行过程和回复。'));
+}
+
+async function loadConversation(force = false) {
+  const id = activity.session;
+  const run = state.status?.activeRun || state.status?.lastRun;
+  if (!id && !activity.runId) return;
+  if (!force && activity.loading) return;
+  const request = ++state.conversationRequest;
+  activity.loading = true;
   try {
-    const data = await api('/api/session-preview?' + new URLSearchParams({ id: sessionId, turns: '8' }));
+    const params = { id, view: 'activity', turns: '8' };
+    if (activity.turnId) params.turnId = activity.turnId;
+    if (!force && activity.data?.version) params.version = activity.data.version;
+    const data = id ? await api('/api/session-preview?' + query(params)) : { events: [] };
     if (request !== state.conversationRequest) return;
-    renderTurns(box, data);
+    activityNote('');
+    if (data.unchanged) return;
+    // A running host may still have the old preview API until the sidecar is reloaded.
+    if (!Array.isArray(data.events)) {
+      const rounds = (data.turns || []).map((turn, i) => ({ id: String(turn.turnId ?? i), title: turn.user }));
+      const i = activity.turnId ? rounds.findIndex((r) => r.id === activity.turnId) : rounds.length - 1;
+      const turn = data.turns?.[i];
+      showRounds(rounds);
+      activity.data = { events: [], fallback: true };
+      if (turn?.user) activity.data.events.push({ type: 'prompt', text: turn.user });
+      if (turn?.assistant) activity.data.events.push({ type: 'assistant', text: turn.assistant });
+      activityNote('当前后台仅提供问答摘要，重载插件后可查看完整协作记录。');
+      renderActivity();
+      return;
+    }
+    showRounds(data.rounds || []);
+    const waiting = state.status?.activeRun && !activity.turnId && data.runId !== activity.runId;
+    if (waiting || (!data.events.length && activity.runId && !activity.turnId && !data.rounds?.length)) {
+      activity.data = runFallback(run);
+      if (activity.data.events.length) activityNote('会话记录尚未就绪，暂时显示任务日志摘要。');
+    } else activity.data = data;
+    renderActivity();
   } catch (e) {
     if (request !== state.conversationRequest) return;
-    clear(box).append(el('p', 'hint hint-warning', `读取对话记录失败：${e.message}`));
+    if ((!activity.data || activity.data.fallback) && activity.runId && !activity.turnId) {
+      activity.data = runFallback(run);
+      renderActivity();
+    }
+    if (!activity.data) clear($('conversation'));
+    activityNote(e.message + (activity.data?.fallback ? '，暂时显示任务日志摘要。' : ''));
+  } finally {
+    if (request === state.conversationRequest) activity.loading = false;
   }
 }
 
@@ -1146,7 +1527,7 @@ async function loadDiff() {
 
 /* ------------------------------------------------------------------ 状态 */
 
-function paintStatus(data) {
+function paintStatus(data, refreshAll) {
   const previous = state.status;
   const finished = !!previous && ((!data.activeRun && !!previous.activeRun)
     || (!!data.lastRun && data.lastRun.runId !== previous.lastRun?.runId));
@@ -1182,11 +1563,14 @@ function paintStatus(data) {
   checkMismatch();
   paintRun(data);
   if (data.health) paintHealth(data.health);
-  const sessionId = data.binding?.sessionId || data.activeRun?.sessionId || (!data.binding && data.lastRun?.sessionId) || '';
-  if (sessionId !== state.conversationId || finished || !previous) {
-    state.conversationId = sessionId;
-    loadConversation(sessionId);
-  }
+  const sessionId = data.activeRun?.sessionId || data.binding?.sessionId || (!data.binding && data.lastRun?.sessionId) || '';
+  const run = data.activeRun || ((!data.binding || (sessionId && data.lastRun?.sessionId === sessionId)) ? data.lastRun : null);
+  const runId = run?.runId || '';
+  const changed = directoryChanged || activity.session !== sessionId || activity.runId !== runId || !previous;
+  if (changed) resetActivity(sessionId, runId);
+  renderLogs(run);
+  if (changed || finished || refreshAll) loadConversation(true);
+  else if (data.activeRun && state.tab === 'task' && !activity.turnId) loadConversation();
   renderContext();
   return { finished, bindingChanged, directoryChanged };
 }
@@ -1205,7 +1589,7 @@ async function poll(refreshAll = false) {
     }
     const hadStatus = !!state.status;
     const wasRunning = !!state.status?.activeRun;
-    const { finished, bindingChanged, directoryChanged } = paintStatus(data);
+    const { finished, bindingChanged, directoryChanged } = paintStatus(data, refreshAll);
     // 轮询第一次发现「空闲 → 运行中」时自动切到任务页
     if (hadStatus && !wasRunning && data.activeRun) selectTab('task');
     if (refreshAll || !hadStatus || finished || directoryChanged) loadDiff().catch((e) => notice(e.message, 'error'));
@@ -1334,10 +1718,10 @@ function setWorkspace(uris) {
   state.status = null;
   state.diff = null;
   state.diffExpanded = false;
-  state.conversationId = '';
   state.knownSessions.clear();
   state.effortDrafts.clear();
-  loadConversation('');
+  resetActivity('', '');
+  renderLogs(null);
   paintRun({});
   renderDiff();
   renderSessions();
@@ -1462,8 +1846,33 @@ function bindEvents() {
   $('noticeClose').addEventListener('click', () => notice(''));
   $('workspace').addEventListener('click', () => copy(state.status?.workspace || state.workspace, '已复制工作目录路径'));
   $('goConfig').addEventListener('click', () => selectTab('config'));
-  $('reloadConversation').addEventListener('click', () => loadConversation(state.conversationId));
-  $('copyLogs').addEventListener('click', () => copy($('logs').textContent, '已复制日志'));
+  $('reloadConversation').addEventListener('click', () => loadConversation(true));
+  for (const input of document.querySelectorAll('input[name="activityScope"]')) {
+    input.addEventListener('change', () => {
+      activity.scope = input.value;
+      renderActivity();
+    });
+  }
+  $('activityRound').addEventListener('change', (event) => {
+    activity.turnId = event.target.value;
+    activity.data = null;
+    $('taskLogs').open = false;
+    renderLogs(activity.runId ? state.status?.activeRun || state.status?.lastRun : null);
+    clear($('conversation')).append(el('p', 'hint', '正在读取这一轮…'));
+    updateLatest();
+    loadConversation(true);
+  });
+  $('activityLatest').addEventListener('click', () => {
+    $('main').scrollTop = $('taskLogs').open
+      ? $('main').scrollTop + $('conversation').getBoundingClientRect().bottom - $('main').getBoundingClientRect().bottom
+      : $('main').scrollHeight;
+  });
+  $('main').addEventListener('scroll', updateLatest, { passive: true });
+  new ResizeObserver(updateLatest).observe($('conversation'));
+  $('copyLogs').addEventListener('click', () => {
+    const run = state.status?.activeRun || state.status?.lastRun;
+    copy((run?.logs || []).map((l) => logEntry(l).text).join('\n'), '已复制日志');
+  });
   $('copyError').addEventListener('click', () => copy($('runDiagnosticsText').textContent, '已复制报错'));
   $('diffRefresh').addEventListener('click', () => loadDiff().catch((e) => notice(e.message, 'error')));
   $('diffToggleAll').addEventListener('click', () => {

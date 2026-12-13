@@ -193,38 +193,42 @@
         </div>
       </section>
 
-      <section class="card" aria-label="当前会话对话记录">
-        <div class="card-head">
-          <h2>当前会话对话记录</h2>
-          <button id="reloadConversation" class="btn btn-quiet" type="button">刷新</button>
+      <section class="card activity" aria-labelledby="activityTitle">
+        <div class="activity-head">
+          <h2 id="activityTitle">协作记录</h2>
+          <select id="activityRound" aria-label="查看其他轮次" hidden></select>
+          <div class="segment segment-compact" role="radiogroup" aria-label="记录范围">
+            <label><input type="radio" name="activityScope" value="all" checked>全部</label>
+            <label><input type="radio" name="activityScope" value="chat">对话</label>
+            <label><input type="radio" name="activityScope" value="tools">操作</label>
+          </div>
+          <button id="activityLatest" type="button" class="btn btn-quiet" hidden>最新 ↓</button>
+          <button id="reloadConversation" class="btn btn-quiet btn-icon" type="button" aria-label="刷新协作记录" title="刷新协作记录">
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.6h-2.6"></path>
+            </svg>
+          </button>
         </div>
-        <div id="conversation" class="stack">
-          <p class="hint">绑定或运行到 Kimi 会话后，这里会显示最近几轮问答。</p>
+        <p id="activityNote" class="hint hint-warning" role="status" hidden></p>
+        <div id="conversation">
+          <p class="hint">绑定或运行 Kimi 会话后，这里会显示派活、执行过程和回复。</p>
         </div>
       </section>
 
-      <section class="card" aria-label="执行轨迹与最近日志">
-        <div class="card-head">
-          <h2>执行轨迹与最近日志</h2>
-          <button id="copyLogs" class="btn btn-quiet" type="button">复制日志</button>
-        </div>
-        <div class="stack">
+      <details class="card" id="taskLogs" hidden>
+        <summary>任务日志<span id="logCount" class="hint tabular"></span></summary>
+        <div class="details-body">
           <div class="log-filter">
             <div id="logFilter" class="segment segment-compact" role="radiogroup" aria-label="日志范围">
               <label><input type="radio" name="logScope" value="all" checked>全部</label>
               <label><input type="radio" name="logScope" value="tool">仅工具</label>
               <label><input type="radio" name="logScope" value="error">仅报错</label>
             </div>
+            <button id="copyLogs" class="btn btn-quiet" type="button">复制全部日志</button>
           </div>
-          <div id="logList" class="log-list"></div>
-          <details>
-            <summary>最近日志（最多 60 条）</summary>
-            <div class="details-body">
-              <pre id="logs" class="pre">暂无日志</pre>
-            </div>
-          </details>
+          <div id="logList" class="log-list" tabindex="0" role="region" aria-label="最近任务日志"></div>
         </div>
-      </section>
+      </details>
 
     </section>
 
