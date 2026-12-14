@@ -684,12 +684,41 @@ function renderLogs(run) {
   else box.append(...rows);
 }
 
+function paintRunChanges(run) {
+  const details = $('runChanges');
+  const files = Array.isArray(run?.git?.changedFiles) ? run.git.changedFiles : null;
+  const signature = files ? JSON.stringify([run.runId, files]) : '';
+  if ((details.dataset.signature || '') === signature) return;
+  details.dataset.signature = signature;
+  details.open = false;
+  details.hidden = !files;
+  $('runChangesCount').textContent = files ? `本轮改动 ${files.length} 个文件` : '';
+  $('runChangeFiles').hidden = !files?.length;
+  $('runChangesDiff').hidden = !files?.length;
+  $('runChangeFiles').replaceChildren(...(files || []).map((file) => {
+    const item = el('li');
+    item.append(el('code', '', file));
+    return item;
+  }));
+}
+
 function paintRun(data) {
   const run = data.activeRun || data.lastRun;
   const active = !!data.activeRun;
   $('stop').hidden = !active;
   $('runProgress').hidden = !active;
   $('taskDot').hidden = !active;
+  const matchingFinishedRun = data.lastRun && (!data.binding ||
+    (data.binding.sessionId || '') === (data.lastRun.sessionId || '')) ? data.lastRun : null;
+  const tabStatus = active ? '运行中' :
+    matchingFinishedRun?.status === 'orphaned' ? '已结束' : (RUN_STATUS_TEXT[matchingFinishedRun?.status] || '');
+  const badge = $('taskTabStatus');
+  if (badge.textContent !== tabStatus) {
+    badge.textContent = tabStatus;
+    $('taskAnnouncement').textContent = tabStatus ? `Kimi 任务：${tabStatus}` : '';
+  }
+  badge.hidden = !tabStatus;
+  paintRunChanges(active ? null : matchingFinishedRun);
   $('runEmpty').hidden = !!run;
   $('goConfig').hidden = !!data.binding;
   const statusText = active ? '运行中' : (RUN_STATUS_TEXT[run?.status] || run?.status || '');
@@ -709,8 +738,6 @@ function paintRun(data) {
     // 计时器只改写数值节点，标签「耗时」不会被冲掉
     add('耗时', formatDuration(data.elapsedSeconds)).id = 'statElapsed';
     add('工具调用', String(run.toolCalls ?? 0));
-    const changed = run.git?.changedFiles?.length;
-    if (Number.isFinite(changed)) add('改动', `${changed} 个文件`);
     if (run.exitCode !== null && run.exitCode !== undefined) add('退出码', String(run.exitCode));
     if (active) startRunTicker(data.activeRun.startedAt || (Date.now() - (data.elapsedSeconds || 0) * 1000));
     else stopRunTicker();
@@ -1489,6 +1516,41 @@ function diffFileRow(file) {
   return details;
 }
 
+function renderDiffFiles(files) {
+  const box = $('diffFiles');
+  const main = $('main');
+  const scrollTop = main.scrollTop;
+  const previous = new Map([...box.children].map((row) => [row.diffPath, row]));
+  let focus = box.contains(document.activeElement) ? document.activeElement : null;
+
+  for (const [index, file] of files.entries()) {
+    const old = previous.get(file.path);
+    const signature = JSON.stringify(file);
+    const row = old?.diffSignature === signature ? old : diffFileRow(file);
+    if (row !== old) {
+      row.diffPath = file.path;
+      row.diffSignature = signature;
+      if (old) {
+        row.open = old.open;
+        const oldPatch = old.querySelector('.diff-code');
+        const patch = row.querySelector('.diff-code');
+        const patchScroll = [oldPatch.scrollTop, oldPatch.scrollLeft];
+        if (old.contains(focus)) {
+          focus = row.querySelector(focus.matches('.diff-code') ? '.diff-code'
+            : focus.matches('button') ? 'button' : 'summary');
+        }
+        old.replaceWith(row);
+        [patch.scrollTop, patch.scrollLeft] = patchScroll;
+      }
+    }
+    if (box.children[index] !== row) box.insertBefore(row, box.children[index] || null);
+    previous.delete(file.path);
+  }
+  for (const row of previous.values()) row.remove();
+  if (focus?.isConnected && focus !== document.activeElement) focus.focus({ preventScroll: true });
+  if (state.tab === 'diff') main.scrollTop = scrollTop;
+}
+
 function renderDiff() {
   const data = state.diff;
   const files = Array.isArray(data?.files) ? data.files : [];
@@ -1501,8 +1563,7 @@ function renderDiff() {
   $('diffSummary').textContent = !data ? '暂无改动'
     : !data.isRepo ? '当前目录不是 Git 仓库'
       : `${files.length} 个文件 · +${summary.added} −${summary.deleted}${data.partial ? ' · 新增行仅部分统计' : ''}${data.truncated ? ' · 部分补丁未展示' : ''}`;
-  const box = clear($('diffFiles'));
-  if (files.length) box.append(...files.map(diffFileRow));
+  renderDiffFiles(files);
   $('diff').hidden = files.length > 0;
   $('diff').textContent = data ? (data.diffStat || data.status || '暂无改动') : '暂无改动';
   $('diffToggleAll').disabled = files.length === 0;
@@ -1588,10 +1649,8 @@ async function poll(refreshAll = false) {
       if (request !== state.statusRequest) return;
     }
     const hadStatus = !!state.status;
-    const wasRunning = !!state.status?.activeRun;
+    // 后台任务只更新标签上的状态，不替用户切页。
     const { finished, bindingChanged, directoryChanged } = paintStatus(data, refreshAll);
-    // 轮询第一次发现「空闲 → 运行中」时自动切到任务页
-    if (hadStatus && !wasRunning && data.activeRun) selectTab('task');
     if (refreshAll || !hadStatus || finished || directoryChanged) loadDiff().catch((e) => notice(e.message, 'error'));
     if (refreshAll || !hadStatus || finished || bindingChanged) loadSessions(false, true).catch((e) => notice(e.message, 'error'));
   } catch (e) {
@@ -1874,6 +1933,7 @@ function bindEvents() {
     copy((run?.logs || []).map((l) => logEntry(l).text).join('\n'), '已复制日志');
   });
   $('copyError').addEventListener('click', () => copy($('runDiagnosticsText').textContent, '已复制报错'));
+  $('runChangesDiff').addEventListener('click', () => selectTab('diff', true));
   $('diffRefresh').addEventListener('click', () => loadDiff().catch((e) => notice(e.message, 'error')));
   $('diffToggleAll').addEventListener('click', () => {
     state.diffExpanded = !state.diffExpanded;

@@ -88,12 +88,15 @@
   <div class="tablist" role="tablist" aria-label="控制台分区">
     <button id="tab-config" class="tab" type="button" role="tab" aria-controls="panel-config" aria-selected="true" tabindex="0">配置与会话</button>
     <button id="tab-task" class="tab" type="button" role="tab" aria-controls="panel-task" aria-selected="false" tabindex="-1">
-      <i id="taskDot" class="dot" data-tone="running" hidden></i><span>任务与对话</span>
+      <i id="taskDot" class="dot" data-tone="running" aria-hidden="true" hidden></i><span>任务与对话</span>
+      <span id="taskTabStatus" class="tab-count" hidden></span>
     </button>
     <button id="tab-diff" class="tab" type="button" role="tab" aria-controls="panel-diff" aria-selected="false" tabindex="-1">
       <span>改动 Diff</span><span id="diffCount" class="tab-count" hidden>0</span>
     </button>
   </div>
+
+  <span id="taskAnnouncement" class="sr-only" role="status"></span>
 
   <main class="main" id="main">
 
@@ -180,6 +183,12 @@
           <progress id="runProgress" class="run-progress" max="100" hidden></progress>
           <div id="run" class="status-line">暂无任务</div>
           <div id="runStats" class="run-stats"></div>
+          <details id="runChanges" class="run-changes" hidden>
+            <summary id="runChangesCount"></summary>
+            <ul id="runChangeFiles"></ul>
+            <p class="hint">工作区 Diff 包含所有未提交改动，不限于本轮。</p>
+            <button id="runChangesDiff" class="btn btn-quiet" type="button">查看工作区 Diff</button>
+          </details>
           <div id="runDiagnostics" class="banner banner-danger" hidden>
             <p id="runDiagnosticsText" class="hint"></p>
             <div class="row">
