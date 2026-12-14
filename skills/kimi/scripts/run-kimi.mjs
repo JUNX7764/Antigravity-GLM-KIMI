@@ -39,7 +39,7 @@ import {
   clearConversation,
   createRunProgress,
   detectWorkspaceConflicts,
-  diffChangedFiles,
+  summarizeRunGit,
   finalizeOrphan,
   findModel,
   findSession,
@@ -854,7 +854,6 @@ async function cmdRun(options, positionals) {
   // 9) 收口：退出码、耗时、git status --short、git diff --stat
   const finishedAt = Date.now();
   const after = gitSnapshot(workspace);
-  const changedFiles = diffChangedFiles(workspace, baseline.status, after.status, fingerprint);
   syncProgress();
   run.finishedAt = finishedAt;
   run.updatedAt = finishedAt;
@@ -862,15 +861,7 @@ async function cmdRun(options, positionals) {
   run.elapsedS = run.durationS;
   run.exitCode = outcome.code;
   run.signal = outcome.signal || null;
-  run.git = {
-    isRepo: after.isRepo,
-    branch: after.branch,
-    head: after.head,
-    statusBefore: baseline.status,
-    status: after.status,
-    diffStat: after.diffStat,
-    changedFiles: changedFiles.map((item) => item.path),
-  };
+  run.git = summarizeRunGit(workspace, baseline, after, fingerprint);
   run.active = false;
   let stopFlagPersisted = false;
   try {
@@ -1018,12 +1009,7 @@ function cmdStop(options, positionals) {
           step: "已中断",
           active: false,
           note: "监督进程已退出，由 stop 中断并收口；退出码未能收集",
-          git: {
-            ...(saved.git || {}),
-            status: git.status,
-            diffStat: git.diffStat,
-            changedFiles: diffChangedFiles(saved.workspace, saved.git?.statusBefore || "", git.status, saved.gitFingerprint).map((item) => item.path),
-          },
+          git: summarizeRunGit(saved.workspace, saved.git, git, saved.gitFingerprint),
         };
         current.runs[run.runId] = finished;
         syncActiveRun(current);

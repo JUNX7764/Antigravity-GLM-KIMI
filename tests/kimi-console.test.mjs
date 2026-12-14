@@ -15,7 +15,7 @@ const effortModel = 'kimi-code/k3-effort';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 before(async () => {
-  temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-'));
+  temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-')));
   home = path.join(temp, 'home'); state = path.join(temp, 'state');
   current = path.join(temp, 'current'); other = path.join(temp, 'other');
   for (const dir of [home, state, current, other]) fs.mkdirSync(dir, { recursive: true });
@@ -1132,7 +1132,11 @@ test('缓慢历史读取不会阻塞状态与停止请求', async () => {
     const next = await api('/api/sessions?' + new URLSearchParams({ workspace: current, all: '1', limit: '1', offset: '1' }));
     assert.equal(next.status, 200);
     assert.ok(Date.now() - pageStart < 1000, '下一页复用列表快照，不再启动慢历史扫描');
-  } finally { spawnSync('trash', [slow, slow + '.started']); fs.writeFileSync(index, '{"slow":false}\n'); }
+  } finally {
+    fs.rmSync(slow, { force: true });
+    fs.rmSync(slow + '.started', { force: true });
+    fs.writeFileSync(index, '{"slow":false}\n');
+  }
 });
 
 test('跨目录绑定以生效目录展示任务，目录被删除后仍可交接并恢复宿主目录', async () => {
@@ -1140,7 +1144,7 @@ test('跨目录绑定以生效目录展示任务，目录被删除后仍可交�
   writeState((s) => { s.conversations['conv-cross-recovery'] = { convId: 'conv-cross-recovery', workspace: gone, projectName: 'gone', model, sessionId: '' }; s.runs = {}; });
   let status = (await api('/api/status?' + new URLSearchParams({ workspace: current, convId: 'conv-cross-recovery' }))).data;
   assert.equal(status.workspace, gone); assert.equal(status.hostWorkspace, current); assert.equal(status.workspaceExists, true);
-  assert.equal(spawnSync('trash', [gone]).status, 0);
+  fs.renameSync(gone, path.join(temp, 'gone-project-moved'));
   status = (await api('/api/status?' + new URLSearchParams({ workspace: current, convId: 'conv-cross-recovery' }))).data;
   assert.equal(status.workspace, gone); assert.equal(status.workspaceExists, false);
   const handoff = await api('/api/handoff', { workspace: gone, convId: 'conv-cross-recovery', sessionId: '' });
@@ -1231,7 +1235,10 @@ test('交接期间新绑定不被清除，兼容旧版无 revision 记录', asyn
     assert.equal(result.status, 409); assert.match(result.data.error, /绑定已变更/);
     const status = (await api(statusQuery('conv-handoff-race'))).data;
     assert.equal(status.binding.revision, 'new-binding'); assert.equal(status.workspace, other);
-  } finally { spawnSync('trash', [slow, slow + '.started']); }
+  } finally {
+    fs.rmSync(slow, { force: true });
+    fs.rmSync(slow + '.started', { force: true });
+  }
 });
 
 test('已确认跨模型续聊可重复同步，改目标后确认不沿用', browserOnly, async (t) => {
