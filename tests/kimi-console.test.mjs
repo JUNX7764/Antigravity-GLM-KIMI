@@ -395,6 +395,36 @@ test('/api/status 遇到监督进程已退出的孤儿任务会自动收口', as
   assert.equal(state.runs['run-orphan'].finalMessage, '已跑完');
 });
 
+test('任务播报区分未统计、Git 零改动和旧记录中的文件清单', () => {
+  const dir = fs.mkdtempSync(path.join(temp, 'banner-'));
+  const hook = path.join(root, 'skills/kimi/scripts/telemetry-hook.mjs');
+  const convId = 'conv-git-report';
+  const banner = (runId, git) => {
+    const lastRun = { runId, convId, status: 'done', finishedAt: Date.now(), git };
+    fs.writeFileSync(path.join(dir, 'antigravity-kimi-status.json'), JSON.stringify({ lastRun }));
+    const result = spawnSync(process.execPath, [hook], {
+      env: { ...env, KIMI_COLLABORATOR_STATE_HOME: dir }, encoding: 'utf8',
+      input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: '继续' }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).injectSteps[0].systemMessage.systemMessage;
+  };
+  assert.match(banner('plain', { isRepo: false, changedFiles: [] }), /未统计文件改动/);
+  assert.match(banner('missing', undefined), /未统计文件改动/);
+  assert.match(banner('clean', { isRepo: true, changedFiles: [] }), /无文件改动/);
+  assert.match(banner('legacy', { changedFiles: ['a', 'b'] }), /2 个文件改动/);
+});
+
+test('交接文本只在 Git 工作区确实干净时写无改动', async () => {
+  const dir = fs.mkdtempSync(path.join(temp, 'handoff-git-'));
+  const handoff = async () => (await api('/api/handoff', params(dir, { convId: 'conv-git-handoff', sessionId: '' }))).data.message;
+  assert.match(await handoff(), /\[当前 Git 改动文件\]\n.*未统计文件改动/);
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: dir }).status, 0);
+  assert.match(await handoff(), /\[当前 Git 改动文件\]\n无\n/);
+  fs.writeFileSync(path.join(dir, 'sample.txt'), 'text');
+  assert.match(await handoff(), /\?\? sample\.txt/);
+});
+
 test('控制台默认绑定 auto，并返回 CLI 能力', async () => {
   const options = await api('/api/options');
   assert.equal(options.data.defaultPermission, 'auto');
@@ -925,6 +955,27 @@ async function consolePage(t, id) {
   return page;
 }
 const browserOnly = { skip: !(process.env.PLAYWRIGHT_CORE && process.env.CHROME_PATH) };
+
+test('任务状态卡不把非 Git 的占位空数组显示为零改动', browserOnly, async (t) => {
+  const page = await consolePage(t, 'git-count');
+  let git;
+  await page.route('**/api/status?**', (route) => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model },
+    lastRun: { runId: 'git-count', status: 'done', git },
+  } }));
+  const card = async (snapshot) => {
+    git = snapshot;
+    await page.goto(base);
+    await page.click('#tab-task');
+    await page.waitForFunction(() => document.getElementById('run').textContent.includes('已完成'));
+    return page.locator('[aria-label="实时任务状态"]').innerText();
+  };
+  const plain = await card({ isRepo: false, changedFiles: [] });
+  assert.doesNotMatch(plain, /0 个文件/);
+  assert.match(plain, /未统计文件改动/);
+  assert.match(await card({ isRepo: true, changedFiles: [] }), /0 个文件/);
+  assert.match(await card({ changedFiles: ['a'] }), /1 个文件/);
+});
 
 test('停止确认期间原任务已结束，不能停止新任务', browserOnly, async (t) => {
   const page = await consolePage(t, 'stop-race');

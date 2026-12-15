@@ -78,7 +78,8 @@ function formatBanner(run) {
   if (Number.isFinite(run.durationS)) parts.push(`耗时 ${formatDuration(run.durationS)}`);
   const git = run.git && typeof run.git === "object" ? run.git : {};
   const changed = Array.isArray(git.changedFiles) ? git.changedFiles.length : String(git.status || "").split(/\r?\n/).filter(Boolean).length;
-  parts.push(changed > 0 ? `${changed} 个文件改动` : "无文件改动");
+  if (git.isRepo === false || (!changed && git.isRepo !== true)) parts.push("未统计文件改动");
+  else parts.push(changed > 0 ? `${changed} 个文件改动` : "无文件改动");
   const label = { failed: "执行失败", stopped: "已被中断", timeout: "超时中断" }[run.status] || "已结束";
   const exitCode = Number.isFinite(run.exitCode) ? `（退出码 ${run.exitCode}）` : "";
   const preview = run.status === "done" ? oneLine(run.finalMessage || "", 100) : run.status === "failed" ? oneLine(run.apiError?.message || run.cliErrorLine || "", 100) : "";
