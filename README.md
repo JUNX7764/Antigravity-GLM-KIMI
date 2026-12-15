@@ -2,7 +2,7 @@
 
 在 Antigravity 里定方案，把改代码和自测交给 Kimi Code CLI。完成后回到同一个对话验收：谁派的任务、Kimi 做了什么、工作区改了哪些文件，都可以在右侧控制台查看。
 
-[安装](#安装) · [第一次派活](#第一次派活) · [使用排查](#使用排查) · [发布记录](https://github.com/JUNX7764/Antigravity-GLM-KIMI/releases)
+[安装](#安装) · [第一次派活](#第一次派活) · [工作原理](#工作原理) · [使用排查](#使用排查) · [发布记录](https://github.com/JUNX7764/Antigravity-GLM-KIMI/releases)
 
 **控制台预览：** 绑定会话 → 查看派活与回复 → 展开文件 Diff。
 
@@ -41,6 +41,150 @@ bash scripts/install.sh
 - **改动 Diff**：逐文件预览 Git 未提交改动。没有 Git 时不要把空白当成「没有文件改动」。
 
 如果等待被取消，已启动的 Kimi 任务可能还在运行。重新查进度即可；要真正停止它，在面板停止所选任务。同一工作区（含父子目录）已有 Kimi 进程时，插件会拦截新的派活，避免互相覆盖。
+
+## 工作原理
+
+### 1. 谁负责什么
+
+Antigravity 负责定方案和验收，Kimi Code CLI 负责执行。右侧控制台是配置和观察入口；它和 Antigravity 都调用同一个派活脚本。
+
+```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 31
+    padding: 11
+---
+flowchart TD
+    A["Antigravity<br/>定方案 · 派活 · 验收"]
+    C["右侧 Kimi 控制台<br/>配置 · 进度 · Diff"]
+    R["派活脚本<br/>run-kimi.mjs"]
+    K["Kimi Code CLI<br/>改代码 · 自测"]
+    S[("插件状态<br/>绑定 · 任务 · 项目记忆")]
+    L[("Kimi 本机会话")]
+
+    A -->|"派活 / 查状态"| R
+    C -->|"绑定 / 停止"| R
+    R -->|"独立进程组启动"| K
+    R -->|"保存状态"| S
+    C -.->|"读取进度"| S
+    K -->|"写会话记录"| L
+    C -.->|"读取历史"| L
+
+    classDef host fill:#eaf2ff,stroke:#5476ad,color:#162a46
+    classDef execution fill:#e8f6ef,stroke:#44816b,color:#164734
+    classDef local fill:#f5f1fc,stroke:#8468ad,color:#3d2a55
+    class A,C host
+    class R,K execution
+    class S,L local
+```
+
+虚线表示读取本地记录。宿主的 `PreInvocation` 钩子也读任务状态，在后续对话轮次中补一条完成摘要。Kimi 的输出另写日志；取消等待不等于停止任务，之后可以重新查询结果。
+
+### 2. 从 `/kimi` 到验收
+
+先绑定，再派活，最后回到同一个对话验收。大需求先确认方案；已确认范围内的小修可以直接派发。
+
+```mermaid
+---
+config:
+  flowchart:
+    rankSpacing: 24
+    padding: 10
+---
+flowchart TD
+    U["1 · 你输入 /kimi"]
+    C["2 · 控制台绑定会话<br/>选择模型、权限和思考档位"]
+    A["3 · Antigravity 定方案并派活<br/>大需求先等你确认"]
+    K["4 · Kimi 执行并自测"]
+    V["5 · Antigravity 复核<br/>汇报结果和改动"]
+
+    U --> C --> A --> K --> V
+
+    classDef setup fill:#eaf2ff,stroke:#5476ad,color:#162a46
+    classDef execution fill:#e8f6ef,stroke:#44816b,color:#164734
+    class U,C,A,V setup
+    class K execution
+```
+
+<details>
+<summary>展开完整时序：控制台、插件和 Kimi 怎样交接</summary>
+
+```mermaid
+---
+config:
+  sequence:
+    mirrorActors: false
+    actorMargin: 34
+    messageMargin: 28
+---
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant A as Antigravity
+    participant P as 插件
+    participant K as Kimi CLI
+
+    U->>A: 输入 /kimi
+    A-->>U: 返回控制台入口
+    U->>P: 选模型、权限、思考档位和会话
+    P->>A: 保存绑定并同步到对话
+    U->>A: 提出任务
+    opt 首次大需求、跨模块或架构调整
+        A-->>U: 给出方案，暂停派活
+        U->>A: 确认方案
+    end
+    A->>P: 派发已确认范围内的任务
+    P->>K: 检查通过后启动
+    K-->>P: 写入日志和最终回复
+    P-->>A: 返回退出状态和改动摘要
+    A-->>U: 复核并汇报
+```
+
+</details>
+
+使用本地写作模型时，Antigravity 先准备大纲和素材。绑定后不必重复输入 `/kimi`；需要重选时再输一次，想结束协同就说「仅用 Antigravity」。
+
+### 3. 派活前检查什么
+
+沿实线看正常流程；虚线是会拦下派活的常见情况。
+
+```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 31
+    padding: 11
+---
+flowchart TD
+    A["1 · 准备任务<br/>工作区、模型、指令、CLI"]
+    B["2 · 校验权限<br/>CLI 支持所选权限"]
+    C["3 · 确定会话与思考档位<br/>跨模型默认新开会话"]
+    D["4 · 检查并发<br/>检查同目录及其上下级"]
+    E["5 · 记录 Git 基线<br/>加锁复核并发和续聊确认"]
+    F["6 · 启动并收口<br/>独立运行 · 结束汇总"]
+    X["拦截：不启动 Kimi<br/>调整后重试"]
+
+    A --> B --> C --> D --> E --> F
+    B -.->|"权限不支持"| X
+    C -.->|"档位无法独立生效"| X
+    D -.->|"已有任务"| X
+
+    classDef check fill:#eaf2ff,stroke:#5476ad,color:#162a46
+    classDef ready fill:#e8f6ef,stroke:#44816b,color:#164734
+    classDef blocked fill:#fff1e9,stroke:#b56c43,color:#613414
+    class A,B,C,D,E check
+    class F ready
+    class X blocked
+```
+
+- **防串台**：不同模型默认不沿用同一会话；「强制续聊」只确认下一次匹配的派活。可独立应用的思考档位只影响该任务，不改全局配置。
+- **防覆盖**：派活前检查一次，登记任务时在锁内再复核一次。没有 Git 时，不把缺失的改动统计当成零。
+- **分清两种改动**：任务摘要来自派活时的记录；「改动 Diff」看的是工作区当前全部未提交改动，可能包含派活前已有的内容。
+
+想看错误码、日志采集、会话恢复或升级细节，见[完整实现方案](docs/IMPLEMENTATION.md)。
 
 ## 使用排查
 
