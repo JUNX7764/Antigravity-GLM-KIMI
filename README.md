@@ -84,6 +84,33 @@ flowchart TD
 
 ### 2. 从 `/kimi` 到验收
 
+先绑定，再派活，最后回到同一个对话验收。大需求先确认方案；已确认范围内的小修可以直接派发。
+
+```mermaid
+---
+config:
+  flowchart:
+    rankSpacing: 24
+    padding: 10
+---
+flowchart TD
+    U["1 · 你输入 /kimi"]
+    C["2 · 控制台绑定会话<br/>选择模型、权限和思考档位"]
+    A["3 · Antigravity 定方案并派活<br/>大需求先等你确认"]
+    K["4 · Kimi 执行并自测"]
+    V["5 · Antigravity 复核<br/>汇报结果和改动"]
+
+    U --> C --> A --> K --> V
+
+    classDef setup fill:#eaf2ff,stroke:#5476ad,color:#162a46
+    classDef execution fill:#e8f6ef,stroke:#44816b,color:#164734
+    class U,C,A,V setup
+    class K execution
+```
+
+<details>
+<summary>展开完整时序：控制台、插件和 Kimi 怎样交接</summary>
+
 ```mermaid
 ---
 config:
@@ -115,9 +142,13 @@ sequenceDiagram
     A-->>U: 复核并汇报
 ```
 
-已确认范围内的小修可以直接派发；使用本地写作模型时，Antigravity 先准备大纲和素材。绑定后不必重复输入 `/kimi`；需要重选时再输一次，想结束协同就说「仅用 Antigravity」。
+</details>
+
+使用本地写作模型时，Antigravity 先准备大纲和素材。绑定后不必重复输入 `/kimi`；需要重选时再输一次，想结束协同就说「仅用 Antigravity」。
 
 ### 3. 派活前检查什么
+
+沿实线看正常流程；虚线是会拦下派活的常见情况。
 
 ```mermaid
 ---
@@ -129,16 +160,16 @@ config:
 ---
 flowchart TD
     A["1 · 准备任务<br/>工作区、模型、指令、CLI"]
-    B["2 · 校验权限<br/>确认当前 CLI 支持所选档位"]
-    C["3 · 确定会话和思考档位<br/>跨模型默认新开会话"]
+    B["2 · 校验权限<br/>CLI 支持所选权限"]
+    C["3 · 确定会话与思考档位<br/>跨模型默认新开会话"]
     D["4 · 检查并发<br/>检查同目录及其上下级"]
     E["5 · 记录 Git 基线<br/>加锁复核并发和续聊确认"]
     F["6 · 启动并收口<br/>独立运行 · 结束汇总"]
-    X["拦截：不启动 Kimi<br/>说明原因，调整后重试"]
+    X["拦截：不启动 Kimi<br/>调整后重试"]
 
     A --> B --> C --> D --> E --> F
-    B -.->|"不支持所选权限"| X
-    C -.->|"显式档位不能独立生效"| X
+    B -.->|"权限不支持"| X
+    C -.->|"档位无法独立生效"| X
     D -.->|"已有任务"| X
 
     classDef check fill:#eaf2ff,stroke:#5476ad,color:#162a46
