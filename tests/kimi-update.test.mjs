@@ -328,6 +328,36 @@ test('checkForUpdate：releases 与 tags 都查，取两者中最高的正式版
   assert.equal(same.hasUpdate, false);
 });
 
+test('/api/update：预发布和草稿不能通过同名 Tag 重新入选，保留其它独立 Tag', async () => {
+  resetState();
+  mockState.releases = [
+    { tag_name: 'v0.9.0', prerelease: true },
+    { tag_name: 'v0.8.0', draft: true },
+    { tag_name: 'v0.3.0', body: '正式版本' },
+  ];
+  mockState.tags = [{ name: 'v0.9.0' }, { name: 'v0.8.0' }, { name: 'v0.4.0' }];
+  const standalone = await api('/api/update?force=1');
+  assert.equal(standalone.data.latestVersion, '0.4.0');
+  assert.equal(standalone.data.source, 'tag');
+
+  mockState.tags.pop();
+  const stable = await api('/api/update?force=1');
+  assert.equal(stable.data.latestVersion, '0.3.0');
+  assert.equal(stable.data.source, 'release');
+  assert.equal(stable.data.notes, '正式版本');
+
+  mockState.releases.pop();
+  const none = await api('/api/update?force=1');
+  assert.equal(none.data.latestVersion, '');
+  assert.equal(none.data.hasUpdate, false);
+  const start = await api('/api/update/start', {
+    targetVersion: '0.9.0', downloadUrl: `${mockBase}/${REPO}/archive/refs/tags/v0.9.0.tar.gz`,
+  });
+  assert.equal(start.status, 400);
+  assert.match(start.data.error, /没有可升级的版本/);
+  assert.equal(plugin.readUpdateStatus(stateHome).status, 'idle');
+});
+
 test('resolveLatest：旧 Release 之后又推了更新的 Tag 时必须选 Tag（不能拿到 Release 就提前返回）', async () => {
   resetState();
   const env = testEnv();
