@@ -49,6 +49,13 @@ bash scripts/install.sh
 Antigravity 负责定方案和验收，Kimi Code CLI 负责执行。右侧控制台是配置和观察入口；它和 Antigravity 都调用同一个派活脚本。
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 31
+    padding: 11
+---
 flowchart TD
     A["Antigravity<br/>定方案 · 派活 · 验收"]
     C["右侧 Kimi 控制台<br/>配置 · 进度 · Diff"]
@@ -61,9 +68,9 @@ flowchart TD
     C -->|"绑定 / 停止"| R
     R -->|"独立进程组启动"| K
     R -->|"保存状态"| S
-    S -.->|"读取进度"| C
+    C -.->|"读取进度"| S
     K -->|"写会话记录"| L
-    L -.->|"读取历史"| C
+    C -.->|"读取历史"| L
 
     classDef host fill:#eaf2ff,stroke:#5476ad,color:#162a46
     classDef execution fill:#e8f6ef,stroke:#44816b,color:#164734
@@ -78,6 +85,13 @@ flowchart TD
 ### 2. 从 `/kimi` 到验收
 
 ```mermaid
+---
+config:
+  sequence:
+    mirrorActors: false
+    actorMargin: 34
+    messageMargin: 28
+---
 sequenceDiagram
     autonumber
     actor U as 用户
@@ -106,13 +120,20 @@ sequenceDiagram
 ### 3. 派活前检查什么
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 24
+    rankSpacing: 31
+    padding: 11
+---
 flowchart TD
     A["1 · 准备任务<br/>工作区、模型、指令、CLI"]
     B["2 · 校验权限<br/>确认当前 CLI 支持所选档位"]
     C["3 · 确定会话和思考档位<br/>跨模型默认新开会话"]
-    D["4 · 检查并发<br/>定位同一工作区和上下级目录"]
+    D["4 · 检查并发<br/>检查同目录及其上下级"]
     E["5 · 记录 Git 基线<br/>加锁复核并发和续聊确认"]
-    F["6 · 启动并收口<br/>子进程独立运行，结束后汇总"]
+    F["6 · 启动并收口<br/>独立运行 · 结束汇总"]
     X["拦截：不启动 Kimi<br/>说明原因，调整后重试"]
 
     A --> B --> C --> D --> E --> F
