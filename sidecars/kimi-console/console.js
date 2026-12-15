@@ -695,7 +695,8 @@ function paintRun(data) {
   const statusText = active ? '运行中' : (RUN_STATUS_TEXT[run?.status] || run?.status || '');
   // 步骤和状态常常是同一句话（比如都是「已完成」），相同时只显示一次
   const step = run?.step && run.step !== statusText ? run.step : '';
-  $('run').textContent = run ? ([statusText, step].filter(Boolean).join(' · ') || '暂无任务') : '暂无任务';
+  const gitHint = run?.git?.isRepo === false ? 'Git 信息不可用，未统计文件改动' : '';
+  $('run').textContent = run ? ([statusText, step, gitHint].filter(Boolean).join(' · ') || '暂无任务') : '暂无任务';
 
   const stats = clear($('runStats'));
   if (run) {
@@ -1528,6 +1529,10 @@ async function loadDiff() {
 /* ------------------------------------------------------------------ 状态 */
 
 function paintStatus(data, refreshAll) {
+  // 非 Git 任务的空数组只是占位，展示层用 null 区分未统计与确实为零。
+  for (const run of [data.activeRun, data.lastRun]) {
+    if (run?.git?.isRepo === false) run.git.changedFiles = null;
+  }
   const previous = state.status;
   const finished = !!previous && ((!data.activeRun && !!previous.activeRun)
     || (!!data.lastRun && data.lastRun.runId !== previous.lastRun?.runId));
