@@ -76,6 +76,7 @@ import {
   str,
   suggestModels,
   syncActiveRun,
+  syncRunBinding,
   truncate,
   updateStatus,
   workspaceKey,
@@ -202,7 +203,7 @@ function sessionModelLabel(sessionModel) {
 /** 给 Gemini / 控制台看的精简运行记录；maxLogs > 0 时只保留末尾若干条日志，为 0 则不带日志。 */
 function publicRun(run, maxLogs = 20) {
   if (!run) return null;
-  const { gitFingerprint, ...view } = run; // 文件指纹只用于内部比对改动，体积大，不输出
+  const { gitFingerprint, bindingRevision, ...view } = run; // 文件指纹和绑定修订号仅供内部比对
   if (!Array.isArray(view.logs)) return view;
   if (maxLogs > 0) view.logs = view.logs.slice(-maxLogs);
   else delete view.logs;
@@ -639,6 +640,7 @@ async function cmdRun(options, positionals) {
       const saved = getConversation(current, convId);
       if (binding && saved && saved.revision === bindingRevision) {
         bindingRevision = setConversation(current, convId, { effort: effort || null }).revision;
+        run.bindingRevision = bindingRevision;
       }
       syncActiveRun(current);
       pruneRuns(current);
@@ -689,6 +691,7 @@ async function cmdRun(options, positionals) {
         (!resumedSession || !sameDir(saved.workspace, workspace) || saved.model !== model.alias || saved.sessionId !== sessionId);
       if (child.pid && (useApproval || changesApprovalTarget)) {
         bindingRevision = setConversation(current, convId, { forceResumeApproval: null }).revision;
+        run.bindingRevision = bindingRevision;
       }
       run.effortSynced = Boolean(effort && child.pid);
       run.pid = child.pid || null;
@@ -901,13 +904,7 @@ async function cmdRun(options, positionals) {
       if (current.workspaceDefaults[projectKey]?.updatedAt === defaultsRevision) {
         setWorkspaceDefault(current, workspace, { model: model.alias, permissionMode, effort: effort || null });
       }
-      const saved = getConversation(current, convId);
-      if (binding && saved && saved.revision === bindingRevision) {
-        setConversation(current, convId, {
-          workspace, projectName: run.projectName, model: model.alias, permissionMode, effort: effort || null,
-          sessionId: run.sessionId || null, sessionTitle: run.sessionId === saved.sessionId ? saved.sessionTitle : null,
-        });
-      }
+      syncRunBinding(current, run);
       return true;
     });
   } catch (error) {

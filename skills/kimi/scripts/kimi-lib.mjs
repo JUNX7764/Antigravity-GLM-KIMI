@@ -1749,6 +1749,7 @@ export function reconcileRuns() {
         // 期间被别的进程写过（监督进程还在收口、或已被 stop 收口）：不覆盖
         if ((tracked.updatedAt || 0) !== (source.updatedAt || 0)) continue;
         status.runs[source.runId] = finished;
+        if (finished.status === "done" && finished.sessionId) syncRunBinding(status, finished);
         changed.push(finished);
       }
       if (changed.length) {
@@ -1832,6 +1833,18 @@ export function setConversation(status, convId, binding = {}) {
   next.updatedAt = now;
   status.conversations[key] = next;
   return next;
+}
+
+/** 正常收口和后台补采共用。只写回本轮登记的绑定，未绑定或缺少修订号的旧记录不推断归属。 */
+export function syncRunBinding(status, run) {
+  if (!run.bindingRevision) return;
+  const saved = getConversation(status, run.convId);
+  if (saved?.revision !== run.bindingRevision) return;
+  setConversation(status, run.convId, {
+    workspace: run.workspace, projectName: run.projectName, model: run.model,
+    permissionMode: run.permissionMode, effort: run.effort || null,
+    sessionId: run.sessionId || null, sessionTitle: run.sessionId === saved.sessionId ? saved.sessionTitle : null,
+  });
 }
 
 export function clearConversation(status, convId) {
