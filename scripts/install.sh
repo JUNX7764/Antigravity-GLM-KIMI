@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 INSTALL_DIR="${KIMI_PLUGIN_INSTALL_DIR:-${HOME}/.gemini/config/plugins/kimi-collaborator}"
 AGY="${KIMI_UPDATE_AGY_BIN:-agy}"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kimi-install.XXXXXXXX")"
