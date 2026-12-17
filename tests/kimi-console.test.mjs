@@ -395,6 +395,36 @@ test('/api/status 遇到监督进程已退出的孤儿任务会自动收口', as
   assert.equal(state.runs['run-orphan'].finalMessage, '已跑完');
 });
 
+test('任务播报区分未统计、Git 零改动和旧记录中的文件清单', () => {
+  const dir = fs.mkdtempSync(path.join(temp, 'banner-'));
+  const hook = path.join(root, 'skills/kimi/scripts/telemetry-hook.mjs');
+  const convId = 'conv-git-report';
+  const banner = (runId, git) => {
+    const lastRun = { runId, convId, status: 'done', finishedAt: Date.now(), git };
+    fs.writeFileSync(path.join(dir, 'antigravity-kimi-status.json'), JSON.stringify({ lastRun }));
+    const result = spawnSync(process.execPath, [hook], {
+      env: { ...env, KIMI_COLLABORATOR_STATE_HOME: dir }, encoding: 'utf8',
+      input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: '继续' }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).injectSteps[0].systemMessage.systemMessage;
+  };
+  assert.match(banner('plain', { isRepo: false, changedFiles: [] }), /未统计文件改动/);
+  assert.match(banner('missing', undefined), /未统计文件改动/);
+  assert.match(banner('clean', { isRepo: true, changedFiles: [] }), /无文件改动/);
+  assert.match(banner('legacy', { changedFiles: ['a', 'b'] }), /2 个文件改动/);
+});
+
+test('交接文本只在 Git 工作区确实干净时写无改动', async () => {
+  const dir = fs.mkdtempSync(path.join(temp, 'handoff-git-'));
+  const handoff = async () => (await api('/api/handoff', params(dir, { convId: 'conv-git-handoff', sessionId: '' }))).data.message;
+  assert.match(await handoff(), /\[当前 Git 改动文件\]\n.*未统计文件改动/);
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: dir }).status, 0);
+  assert.match(await handoff(), /\[当前 Git 改动文件\]\n无\n/);
+  fs.writeFileSync(path.join(dir, 'sample.txt'), 'text');
+  assert.match(await handoff(), /\?\? sample\.txt/);
+});
+
 test('控制台默认绑定 auto，并返回 CLI 能力', async () => {
   const options = await api('/api/options');
   assert.equal(options.data.defaultPermission, 'auto');
@@ -925,6 +955,27 @@ async function consolePage(t, id) {
   return page;
 }
 const browserOnly = { skip: !(process.env.PLAYWRIGHT_CORE && process.env.CHROME_PATH) };
+
+test('任务状态卡不把非 Git 的占位空数组显示为零改动', browserOnly, async (t) => {
+  const page = await consolePage(t, 'git-count');
+  let git;
+  await page.route('**/api/status?**', (route) => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model },
+    lastRun: { runId: 'git-count', status: 'done', git },
+  } }));
+  const card = async (snapshot) => {
+    git = snapshot;
+    await page.goto(base);
+    await page.click('#tab-task');
+    await page.waitForFunction(() => document.getElementById('run').textContent.includes('已完成'));
+    return page.locator('[aria-label="实时任务状态"]').innerText();
+  };
+  const plain = await card({ isRepo: false, changedFiles: [] });
+  assert.doesNotMatch(plain, /0 个文件/);
+  assert.match(plain, /未统计文件改动/);
+  assert.match(await card({ isRepo: true, changedFiles: [] }), /0 个文件/);
+  assert.match(await card({ changedFiles: ['a'] }), /1 个文件/);
+});
 
 test('停止确认期间原任务已结束，不能停止新任务', browserOnly, async (t) => {
   const page = await consolePage(t, 'stop-race');
@@ -1626,4 +1677,76 @@ test('协作记录长轮次保留中间问答，子任务在操作筛选里计�
   await page.locator('[name="activityScope"][value="all"]').click();
   assert.equal(await box.getByText('请复查').count(), 1);
   assert.equal(await box.getByText('检查通过').count(), 1);
+});
+
+test('后台任务不抢标签页或输入焦点，状态卡区分本轮改动与工作区 Diff', browserOnly, async (t) => {
+  const page = await consolePage(t, 'nonintrusive-task');
+  await page.setViewportSize({ width: 320, height: 800 });
+  page.setDefaultTimeout(11000);
+  const run = liveRun('quiet-task', 'conv-nonintrusive-task', { sessionId: 'current' });
+  let activeRun = null, lastRun = null, sessionId = 'current';
+  await page.route('**/api/status?**', (route) => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model },
+    binding: { model, workspace: current, sessionId }, activeRun, lastRun,
+  } }));
+  await page.route('**/api/diff?**', (route) => {
+    const files = [{ path: 'preexisting.md', status: 'M', added: 80, deleted: 0,
+      patch: Array.from({ length: 80 }, (_, i) => '+任务前已存在的改动 ' + i).join('\n') }];
+    if (lastRun) files.push({ path: 'updated.md', status: 'M', added: 1, patch: '+本轮新改动' });
+    return route.fulfill({ json: { ok: true, isRepo: true, workspace: current, branch: 'main',
+      files, summary: { files: files.length, added: lastRun ? 81 : 80, deleted: 0 } } });
+  });
+  await page.goto(base);
+  await page.locator('#runEmpty').waitFor({ state: 'attached' });
+  await page.waitForFunction(() => document.getElementById('lock').textContent === '已锁定');
+  const search = page.locator('#search');
+  await search.fill('我的会话筛选');
+  activeRun = run;
+  await page.waitForFunction(() => document.getElementById('run').textContent.startsWith('运行中'));
+  assert.equal(await page.locator('#tab-config').getAttribute('aria-selected'), 'true');
+  assert.equal(await search.inputValue(), '我的会话筛选');
+  assert.equal(await search.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await page.locator('#taskTabStatus').textContent(), '运行中');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+
+  await page.click('#tab-diff');
+  const priorFile = page.locator('#diffFiles details').filter({ hasText: 'preexisting.md' });
+  await priorFile.locator('summary').click();
+  const code = priorFile.locator('pre');
+  await code.focus();
+  const patchOffset = await code.evaluate((node) => { node.scrollTop = 80; return node.scrollTop; });
+  assert.ok(patchOffset > 0);
+  activeRun = null;
+  lastRun = { ...run, status: 'done', step: '已完成', finishedAt: Date.now(),
+    git: { changedFiles: ['updated.md', 'nested/report.txt'] } };
+  await page.waitForFunction(() => document.getElementById('run').textContent === '已完成');
+  assert.equal(await page.locator('#tab-diff').getAttribute('aria-selected'), 'true');
+  await page.locator('#diffFiles').getByText('updated.md', { exact: true }).waitFor();
+  assert.equal(await priorFile.evaluate((node) => node.open), true);
+  assert.equal(await code.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await code.evaluate((node) => node.scrollTop), patchOffset);
+  assert.equal(await page.locator('#taskTabStatus').textContent(), '已完成');
+
+  await page.click('#tab-task');
+  const changes = page.locator('#runChanges');
+  assert.equal(await changes.locator('summary').textContent(), '本轮改动 2 个文件');
+  await changes.locator('summary').click();
+  assert.deepEqual(await changes.locator('li').allTextContents(), ['updated.md', 'nested/report.txt']);
+  assert.match(await changes.innerText(), /工作区 Diff 包含所有未提交改动/);
+  await changes.getByRole('button', { name: '查看工作区 Diff' }).click();
+  assert.equal(await page.locator('#tab-diff').getAttribute('aria-selected'), 'true');
+  await page.locator('#diffFiles').getByText('preexisting.md', { exact: true }).waitFor();
+  assert.equal(await changes.getByText('preexisting.md', { exact: true }).count(), 0);
+
+  // 正查改动时另一任务开始，也不能切页。
+  activeRun = liveRun('next-quiet-task', 'conv-nonintrusive-task', { sessionId: 'current' });
+  await page.waitForFunction(() => document.getElementById('run').textContent.startsWith('运行中'));
+  assert.equal(await page.locator('#tab-diff').getAttribute('aria-selected'), 'true');
+  await page.click('#tab-task');
+  assert.equal(await changes.isHidden(), true);
+
+  activeRun = null;
+  sessionId = 'other';
+  await page.waitForFunction(() => !document.getElementById('run').textContent.startsWith('运行中'));
+  assert.equal(await changes.isHidden(), true, '不能把上个会话的改动放进新会话');
 });

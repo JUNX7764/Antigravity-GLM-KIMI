@@ -1704,7 +1704,7 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
     intercepted: Boolean(recovered?.intercepted || run.intercepted),
     interceptions: recovered?.interceptions?.length ? recovered.interceptions : run.interceptions || [],
     exitCode: null,
-    git: { ...run.git, ...git, changedFiles: diffChangedFiles(run.workspace, run.git?.statusBefore || "", git.status, run.gitFingerprint).map((item) => item.path) },
+    git: summarizeRunGit(run.workspace, run.git, git, run.gitFingerprint),
   };
 }
 
@@ -1749,6 +1749,7 @@ export function reconcileRuns() {
         // 期间被别的进程写过（监督进程还在收口、或已被 stop 收口）：不覆盖
         if ((tracked.updatedAt || 0) !== (source.updatedAt || 0)) continue;
         status.runs[source.runId] = finished;
+        if (finished.status === "done" && finished.sessionId) syncRunBinding(status, finished);
         changed.push(finished);
       }
       if (changed.length) {
@@ -1832,6 +1833,18 @@ export function setConversation(status, convId, binding = {}) {
   next.updatedAt = now;
   status.conversations[key] = next;
   return next;
+}
+
+/** 正常收口和后台补采共用。只写回本轮登记的绑定，未绑定或缺少修订号的旧记录不推断归属。 */
+export function syncRunBinding(status, run) {
+  if (!run.bindingRevision) return;
+  const saved = getConversation(status, run.convId);
+  if (saved?.revision !== run.bindingRevision) return;
+  setConversation(status, run.convId, {
+    workspace: run.workspace, projectName: run.projectName, model: run.model,
+    permissionMode: run.permissionMode, effort: run.effort || null,
+    sessionId: run.sessionId || null, sessionTitle: run.sessionId === saved.sessionId ? saved.sessionTitle : null,
+  });
 }
 
 export function clearConversation(status, convId) {
@@ -2155,6 +2168,31 @@ export function diffChangedFiles(workspace, beforeStatus, afterStatus, fingerpri
     if (!after.has(filePath)) changed.push({ path: filePath, change: "reverted" });
   }
   return changed;
+}
+
+/**
+ * 保留工作区状态，同时把任务期间 HEAD 的净改动合并进文件清单；
+ * 当前工作区的未提交 diff 仍由快照字段表示。
+ */
+export function summarizeRunGit(workspace, baseline, after, fingerprint) {
+  const statusBefore = baseline?.statusBefore ?? baseline?.status ?? "";
+  const headBefore = baseline?.headBefore !== undefined ? baseline.headBefore : baseline?.head;
+  const changed = new Set(diffChangedFiles(workspace, statusBefore, after.status, fingerprint).map(({ path }) => path));
+  const isCommit = (value) => typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+  if (after.isRepo && isCommit(after.head) && after.head !== headBefore) {
+    const dir = normalizeWorkspace(workspace);
+    const args = headBefore === null
+      ? ["ls-tree", "-r", "--name-only", "-z", after.head, "--", "."]
+      : isCommit(headBefore)
+        ? ["diff", "--relative", "--no-renames", "--name-only", "-z", headBefore, after.head, "--", "."]
+        : null;
+    // 老记录可能没有起始 HEAD；无法比较时保留原有的工作区统计。
+    if (args) {
+      const names = gitCapture(dir, args, 3000) || "";
+      for (const name of names.split("\0")) if (name) changed.add(name);
+    }
+  }
+  return { ...after, headBefore, statusBefore, changedFiles: [...changed] };
 }
 
 function fileFingerprint(dir, filePath) {

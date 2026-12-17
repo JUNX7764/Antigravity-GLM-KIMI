@@ -1515,6 +1515,27 @@
     color: var(--c-ink-3);
   }
 
+  .run-changes {
+    border-block-start: 1px solid var(--c-line);
+    padding-block-start: var(--s-2);
+    font-size: 0.8125rem;
+  }
+
+  .run-changes summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .run-changes ul {
+    padding-inline-start: var(--s-4);
+    margin-block: var(--s-2);
+    overflow-wrap: anywhere;
+  }
+
+  .run-changes .btn {
+    margin-block-start: var(--s-1);
+  }
+
   .run-stats:empty {
     display: none;
   }

@@ -69,7 +69,15 @@ if (process.env.FAKE_PROFILE_LOG) {
 }
 if (process.env.FAKE_RUN_LOG) fs.appendFileSync(process.env.FAKE_RUN_LOG, JSON.stringify({ argv: args, config: fs.readFileSync(process.env.FAKE_CONFIG, 'utf8'), effort: process.env.KIMI_MODEL_THINKING_EFFORT || null }) + '\n');
 if (process.env.FAKE_DELAY_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_DELAY_MS));
+if (process.env.FAKE_GIT_COMMIT) {
+  const git = (...args) => require('node:child_process').execFileSync('git', args);
+  fs.writeFileSync('committed.txt', 'committed');
+  git('add', 'committed.txt');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'task commit');
+  if (process.env.FAKE_GIT_DIRTY) fs.writeFileSync('dirty.txt', 'not committed');
+}
 if (process.env.FAKE_REBIND) require('node:child_process').execFileSync(process.execPath, JSON.parse(process.env.FAKE_REBIND));
+if (process.env.FAKE_RUNNING_STATE) fs.copyFileSync(process.env.KIMI_COLLABORATOR_STATE_HOME + '/antigravity-kimi-status.json', process.env.FAKE_RUNNING_STATE);
 console.log(JSON.stringify({ role: 'meta', type: 'system.version', version: 'fake 1.0' }));
 console.log(JSON.stringify({ role: 'assistant', content: '已完成' }));
 console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'session_fake' }));
@@ -232,6 +240,49 @@ test('任务期间重新绑定后，旧任务完成不会改回旧模型和会�
   assert.equal(latest.binding.sessionId, null);
   assert.equal(latest.workspaceDefault.model, UNSUPPORTED);
   assert.equal(latest.lastRun.model, SUPPORTED);
+});
+
+test('监督结束后按日志恢复新会话，下一次派活续聊且不覆盖新绑定', () => {
+  const dir = path.join(temp, 'recover-session');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'antigravity-kimi-status.json');
+  const snapshot = path.join(dir, 'running.json');
+  const sessions = path.join(dir, 'sessions.json');
+  fs.writeFileSync(sessions, JSON.stringify([{ id: 'session_fake', workDir: workspace }]));
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: sessions };
+  const scope = [workspace, '--conv-id', 'recover'];
+  const bind = ['bind', ...scope, '--model', SUPPORTED];
+  const status = () => run(['status', ...scope], extra).data;
+  assert.equal(run(bind, extra).status, 0);
+  const first = run(['run', ...scope, '--prompt', '新开任务'], { ...extra, FAKE_RUNNING_STATE: snapshot });
+  assert.equal(first.status, 0, first.stderr);
+
+  // 保留真实任务日志，重放监督进程退出前的状态；不依赖信号及后台进程的退出时序。
+  const replay = () => fs.copyFileSync(snapshot, file);
+  replay();
+  const recovered = status();
+  assert.deepEqual(recovered.reconciled, [first.data.run.runId]);
+  assert.equal(recovered.lastRun.status, 'done');
+  assert.equal(recovered.lastRun.sessionId, 'session_fake');
+  assert.equal(recovered.binding.sessionId, 'session_fake');
+  const log = path.join(dir, 'resume.log');
+  const next = run(['run', ...scope, '--prompt', '继续'], { ...extra, FAKE_RUN_LOG: log });
+  assert.equal(next.status, 0, next.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(log, 'utf8')).argv.slice(0, 2), ['-S', 'session_fake']);
+
+  // 即使工作区、模型完全一样，用户重新选了「新开会话」也不能恢复旧会话。
+  replay();
+  const rebound = run(bind, extra).data.binding;
+  assert.equal(rebound.sessionId, null);
+  assert.deepEqual(status().binding, rebound);
+  replay();
+  assert.equal(run(['bind', '--conv-id', 'recover', '--clear'], extra).status, 0);
+  assert.equal(status().binding, null);
+
+  const legacy = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+  delete legacy.runs[first.data.run.runId].bindingRevision;
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  assert.equal(status().binding.sessionId, null);
 });
 
 test('命令行 status 和 stop 尊重明确指定的对话 ID', () => {
@@ -705,4 +756,31 @@ test('异常退出后只回收已结束任务的独立配置，保留仍在运�
   assert.match(fs.readFileSync(live, 'utf8'), /effort = "low"/);
   assert.equal(fs.readFileSync(changed, 'utf8'), 'replacement');
   assert.equal(fs.readFileSync(cfg, 'utf8'), source);
+});
+
+test('run Git 摘要包含任务内已提交和未提交的文件，只统计当前工作区', () => {
+  const repo = fs.mkdtempSync(path.join(temp, 'git-run-'));
+  const project = path.join(repo, 'project');
+  fs.mkdirSync(project);
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  fs.writeFileSync(path.join(repo, 'outside.txt'), 'outside');
+  fs.writeFileSync(path.join(project, 'before.txt'), 'baseline');
+  git('add', '.');
+  git('commit', '-qm', 'baseline');
+  const initialHead = git('rev-parse', 'HEAD');
+  // An already-dirty file outside this workspace should not appear in the task.
+  fs.appendFileSync(path.join(repo, 'outside.txt'), 'unrelated');
+  const result = run(['run', project, '--conv-id', 'conv-git-committed', '--model', UNSUPPORTED, '--permission', 'auto', '--prompt', '检查 Git 摘要'], {
+    FAKE_GIT_COMMIT: '1', FAKE_GIT_DIRTY: '1',
+  });
+  assert.equal(result.status, 0, JSON.stringify(result.data));
+  assert.notEqual(git('rev-parse', 'HEAD'), initialHead);
+  assert.deepEqual(result.data.run.git.changedFiles.sort(), ['committed.txt', 'dirty.txt']);
+  assert.match(result.data.run.git.status, /dirty\.txt/);
+  assert.doesNotMatch(result.data.run.git.status, /committed\.txt|outside\.txt/);
 });
