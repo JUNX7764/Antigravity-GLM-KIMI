@@ -211,9 +211,9 @@ async function updateStart(p) {
   if (check.error) throw new Error(`无法获取最新版本信息：${check.error}`);
   const wanted = String(p.targetVersion || '').trim().replace(/^v/i, '');
   const target = wanted || check.latestVersion;
-  if (!target) throw new Error('没有可升级的版本');
+  if (!check.latestVersion) throw new Error('没有可升级的版本');
   if (!updateCheck.isVersionNewer(target, check.currentVersion)) throw new Error(`目标版本 v${target} 不高于当前版本 v${check.currentVersion || '未知'}`);
-  if (check.latestVersion && target !== check.latestVersion) throw new Error('目标版本与最新版本不一致，请重新检查后再升级');
+  if (target !== check.latestVersion) throw new Error('目标版本与最新版本不一致，请重新检查后再升级');
   const downloadUrl = String(p.downloadUrl || check.downloadUrl || '').trim();
   const sha256Url = String(p.sha256Url || check.sha256Url || '').trim();
   if (!downloadUrl) throw new Error('缺少下载地址');
