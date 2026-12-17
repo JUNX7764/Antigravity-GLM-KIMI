@@ -136,6 +136,19 @@ export function str(value) {
   return value === undefined || value === null ? "" : String(value);
 }
 
+export function trashOrRemove(targets) {
+  const list = (Array.isArray(targets) ? targets : [targets]).filter(target => typeof target === "string" && target);
+  if (!list.length) return true;
+  const result = spawnSync("trash", list, { stdio: "ignore", timeout: 4000 });
+  if (result.status === 0) return true;
+  try {
+    for (const target of list) fs.rmSync(target, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function toInt(value) {
   if (value === undefined || value === null || value === "") return null;
   const n = typeof value === "number" ? value : Number(String(value).replace(/_/g, ""));

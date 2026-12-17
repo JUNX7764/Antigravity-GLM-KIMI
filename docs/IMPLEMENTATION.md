@@ -92,7 +92,7 @@ tests/                           node --test 回归测试
 | `activeRun` / `lastRun` | 当前任务 / 最近一次任务 |
 | `cliCapabilities` | 探测到的 Kimi CLI 能力（是否支持 `-p` 加 `--yolo`） |
 
-其他文件：任务日志在 `~/.kimi-code/` 下的日志目录（`<runId>.stream.jsonl`、`.stderr.log`，最多保留 60 个）；升级状态在 `antigravity-kimi-update-status.json`；钩子的播报标记在单独的 announced 文件。
+其他文件：任务日志在 `~/.kimi-code/` 下的日志目录（`<runId>.stream.jsonl`、`.stderr.log`、`.patches.json`，合计最多保留 90 个；优先移入废纸篓，不可用时安全删除）；升级状态在 `antigravity-kimi-update-status.json`；钩子的播报标记在单独的 announced 文件。
 
 ## 5. 核心逻辑路径
 
@@ -208,7 +208,7 @@ Kimi 的指令里默认禁止 `git commit`/`push`/`reset --hard`/`checkout --`�
 `sidecar.json` 声明启动 `node server.mjs`，界面挂在右侧面板。`server.mjs` 的行为：
 
 - 检测到宿主环境变量（`ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN`、`ANTIGRAVITY_SIDECAR_WEB_PORT`）时，通过 `sidecar_sdk` 注册页面和 API。
-- 否则只有设置 `KIMI_CONSOLE_STANDALONE=1` 才启动，只监听 `127.0.0.1`（默认 18766），请求体上限 64KB。
+- 否则只有设置 `KIMI_CONSOLE_STANDALONE=1` 才启动，只监听 `127.0.0.1`（默认 18766），请求体上限 64KB。独立服务校验回环 Host 和同源 Origin，POST 还须携带 `X-Kimi-Console-Request: 1`，阻止其他网页触发状态变更。
 - `index.html` 里有占位符，服务启动时把 `console.css`、`console.js` 和版本号内联进去，输出一个单页。
 
 API 路由：
@@ -300,7 +300,7 @@ flowchart TD
 | 升级风险 | 域名白名单、SHA256、清单校验、`validate --strict`、失败回滚、有任务时拒绝 |
 | 会话 ID 路径穿越 | `isValidSessionId` 严格校验 |
 | 钩子出错 | 一律输出 `{}`，不阻断对话 |
-| 侧车暴露面 | 独立模式只监听 127.0.0.1，且必须显式设置环境变量 |
+| 侧车暴露面 | 独立模式只监听 127.0.0.1，必须显式设置环境变量，并校验 Host、Origin 与 POST 防伪请求头 |
 
 ## 8. 已知限制
 

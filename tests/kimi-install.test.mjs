@@ -9,13 +9,13 @@ import { prepareInstall, shellQuote } from '../scripts/prepare-install.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function trashTemp(temp, t) {
-  const result = spawnSync('trash', [temp], { encoding: 'utf8' });
-  if (result.error || result.status !== 0) t.diagnostic(`临时目录未能移入废纸篓，已保留：${temp}`);
+function removeTemp(temp, t) {
+  try { fs.rmSync(temp, { recursive: true, force: true }); }
+  catch (error) { t.diagnostic(`临时目录未能删除，已保留：${temp} (${error.message})`); }
 }
 
 test('安装入口为实际路径生成命令，隔离源码并验证真正安装目录', (t) => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-install-test-'));
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-install-test-')));
   try {
     const source = path.join(temp, 'source');
     const dest = path.join(temp, "用户 空格 '$`!", 'kimi-collaborator');
@@ -67,7 +67,7 @@ test('安装入口为实际路径生成命令，隔离源码并验证真正安�
     const retainedPath = retained.stderr.match(/临时目录未能移入废纸篓，已保留：([^\n]+)/)?.[1];
     assert.ok(retainedPath, retained.stderr);
     assert.ok(fs.existsSync(retainedPath));
-  } finally { trashTemp(temp, t); }
+  } finally { removeTemp(temp, t); }
 });
 
 test('准备副本拒绝缺失文档、符号链接和非绝对安装路径', (t) => {
@@ -79,5 +79,5 @@ test('准备副本拒绝缺失文档、符号链接和非绝对安装路径', (t
     assert.throws(() => prepareInstall(source, path.join(temp, 'b'), path.join(temp, 'installed')), /缺少/);
     fs.symlinkSync('/tmp', path.join(source, 'link'));
     assert.throws(() => prepareInstall(source, path.join(temp, 'c'), path.join(temp, 'installed')), /符号链接/);
-  } finally { trashTemp(temp, t); }
+  } finally { removeTemp(temp, t); }
 });

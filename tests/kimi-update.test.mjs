@@ -206,11 +206,14 @@ after(async () => {
     await new Promise((resolve) => server.once('exit', resolve));
   }
   if (mock) await new Promise((resolve) => mock.close(resolve));
-  if (temp && spawnSync('trash', [temp]).status !== 0) console.error(`temporary fixtures retained: ${temp}`);
+  if (temp) {
+    try { fs.rmSync(temp, { recursive: true, force: true }); }
+    catch (error) { console.error(`temporary fixtures retained: ${temp} (${error.message})`); }
+  }
 });
 
 async function api(route, body) {
-  const response = await fetch(base + route, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const response = await fetch(base + route, body ? { method: 'POST', headers: { 'content-type': 'application/json', 'x-kimi-console-request': '1' }, body: JSON.stringify(body) } : {});
   return { status: response.status, data: await response.json() };
 }
 
@@ -665,7 +668,7 @@ test('回滚失败时保留完整备份并向用户提供恢复路径', async ()
     assert.equal(fs.readFileSync(path.join(backup, 'old-marker.txt'), 'utf8'), 'old plugin\n');
   } finally {
     fs.cpSync = original;
-    if (backup) spawnSync('trash', [path.dirname(backup)]);
+    if (backup) fs.rmSync(path.dirname(backup), { recursive: true, force: true });
   }
 });
 

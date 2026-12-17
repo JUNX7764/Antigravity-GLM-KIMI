@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
   paths,
+  trashOrRemove,
   kimiBin,
   isPidAlive,
   taskConfigText,
@@ -142,7 +143,7 @@ default_effort = "high"
 }
 
 function trash(dir) {
-  return spawnSync('trash', [dir], { stdio: 'ignore', timeout: 4000 }).status === 0;
+  return trashOrRemove([dir]);
 }
 
 // An updated CLI can support an explicit flag or start honoring the existing env variable.
@@ -204,7 +205,7 @@ const taskPrefix = '.antigravity-effort-';
 const ownerFile = '.task-owner.json';
 
 // A task home is private. Never follow a replaced config link, edit the user's config,
-// or move the original sessions and locks. Scrub the task copy before trashing it.
+// or move the original sessions and locks. Scrub the task copy before disposing of it.
 function cleanTask(dir, identity) {
   try {
     if (!fs.lstatSync(dir).isDirectory()) return false;

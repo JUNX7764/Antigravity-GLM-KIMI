@@ -59,7 +59,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "c
 KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
 ```
 
-然后访问 `http://127.0.0.1:18766/`，按 Ctrl-C 停止。独立模式下控制台无法向宿主对话发消息，生成的文本会被复制出来。
+然后访问 `http://127.0.0.1:18766/`，按 Ctrl-C 停止。独立服务只接受回环 Host 与同源 Origin，控制台 POST 会携带 `X-Kimi-Console-Request: 1`；直接调用 API 的脚本也需带这个请求头。独立模式下控制台无法向宿主对话发消息，生成的文本会被复制出来。
 
 隔离调试用到的环境变量：
 

@@ -95,7 +95,10 @@ console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_
 });
 
 after(() => {
-  if (temp && spawnSync('trash', [temp]).status !== 0) console.error(`temporary fixtures retained: ${temp}`);
+  if (temp) {
+    try { fs.rmSync(temp, { recursive: true, force: true }); }
+    catch (error) { console.error(`temporary fixtures retained: ${temp} (${error.message})`); }
+  }
 });
 
 function run(args, extraEnv = {}) {
@@ -734,7 +737,11 @@ if (args.includes('test/model')) {
 });
 
 test('异常退出后只回收已结束任务的独立配置，保留仍在运行的任务和被替换的文件', () => {
-  const { cfg, source, extra } = openAIContext('orphan-config');
+  const { cfg, dir, source, extra } = openAIContext('orphan-config');
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'trash'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const withoutTrash = { ...extra, PATH: `${bin}:${process.env.PATH}` };
   const script = `
     import { parseKimiConfig } from '${new URL('../skills/kimi/scripts/kimi-lib.mjs', import.meta.url)}';
     import { createTaskHome } from '${new URL('../skills/kimi/scripts/effort.mjs', import.meta.url)}';
@@ -745,20 +752,43 @@ test('异常退出后只回收已结束任务的独立配置，保留仍在运�
     console.log(JSON.stringify([ended.dir, live.dir, changed.dir]));
   `;
   const owner = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    env: { ...env, ...extra },
+    env: { ...env, ...withoutTrash },
     encoding: 'utf8',
   });
   assert.equal(owner.status, 0, owner.stderr);
   const [ended, live, changed] = JSON.parse(owner.stdout).map((dir) => path.join(dir, 'config.toml'));
   fs.renameSync(changed, changed + '.previous');
   fs.writeFileSync(changed, 'replacement');
-  assert.notEqual(run(['stop'], extra).status, 0);
+  assert.notEqual(run(['stop'], withoutTrash).status, 0);
   assert.match(fs.readFileSync(ended, 'utf8'), /effort = "low"/);
-  assert.equal(run(['status', workspace], extra).status, 0);
+  assert.equal(run(['status', workspace], withoutTrash).status, 0);
+  assert.equal(fs.existsSync(path.dirname(ended)), false, 'trash 不可用时应直接回收已清理的私有目录');
   if (fs.existsSync(ended)) assert.equal(fs.readFileSync(ended, 'utf8'), '');
   assert.match(fs.readFileSync(live, 'utf8'), /effort = "low"/);
   assert.equal(fs.readFileSync(changed, 'utf8'), 'replacement');
   assert.equal(fs.readFileSync(cfg, 'utf8'), source);
+});
+
+test('trash 不可用时仍清理超龄任务日志', () => {
+  const dir = path.join(temp, 'prune-logs');
+  const bin = path.join(dir, 'bin');
+  const logs = path.join(dir, 'antigravity-kimi-logs');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'trash'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  for (let i = 0; i <= 90; i++) {
+    const file = path.join(logs, `run-old-${i}.stream.jsonl`);
+    fs.writeFileSync(file, '');
+    const time = new Date(1700000000000 + i * 1000);
+    fs.utimesSync(file, time, time);
+  }
+  const result = run(['run', workspace, '--conv-id', 'conv-prune-logs', '--model', UNSUPPORTED, '--permission', 'auto', '--prompt', '清理日志'], {
+    KIMI_COLLABORATOR_STATE_HOME: dir,
+    PATH: `${bin}:${process.env.PATH}`,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(path.join(logs, 'run-old-0.stream.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(logs, 'run-old-90.stream.jsonl')), true);
 });
 
 test('run Git 摘要包含任务内已提交和未提交的文件，只统计当前工作区', () => {

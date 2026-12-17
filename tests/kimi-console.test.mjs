@@ -15,7 +15,7 @@ const effortModel = 'kimi-code/k3-effort';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 before(async () => {
-  temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-'));
+  temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-console-regression-')));
   home = path.join(temp, 'home'); state = path.join(temp, 'state');
   current = path.join(temp, 'current'); other = path.join(temp, 'other');
   for (const dir of [home, state, current, other]) fs.mkdirSync(dir, { recursive: true });
@@ -56,10 +56,13 @@ before(async () => {
 });
 after(async () => {
   if (server && server.exitCode === null) { server.kill(); await new Promise((resolve) => server.once('exit', resolve)); }
-  if (temp) { const result = spawnSync('trash', [temp]); if (result.status !== 0) console.error(`temporary fixtures retained: ${temp}`); }
+  if (temp) {
+    try { fs.rmSync(temp, { recursive: true, force: true }); }
+    catch (error) { console.error(`temporary fixtures retained: ${temp} (${error.message})`); }
+  }
 });
 async function api(route, body) {
-  const response = await fetch(base + route, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const response = await fetch(base + route, body ? { method: 'POST', headers: { 'content-type': 'application/json', 'x-kimi-console-request': '1' }, body: JSON.stringify(body) } : {});
   return { status: response.status, data: await response.json() };
 }
 const params = (workspace, extra = {}) => ({ workspace, convId: 'conv-regression', model, permissionMode: 'auto', ...extra });
@@ -1187,7 +1190,7 @@ test('缓慢历史读取不会阻塞状态与停止请求', async () => {
     const next = await api('/api/sessions?' + new URLSearchParams({ workspace: current, all: '1', limit: '1', offset: '1' }));
     assert.equal(next.status, 200);
     assert.ok(Date.now() - pageStart < 1000, '下一页复用列表快照，不再启动慢历史扫描');
-  } finally { spawnSync('trash', [slow, slow + '.started']); fs.writeFileSync(index, '{"slow":false}\n'); }
+  } finally { for (const file of [slow, slow + '.started']) fs.rmSync(file, { force: true }); fs.writeFileSync(index, '{"slow":false}\n'); }
 });
 
 test('跨目录绑定以生效目录展示任务，目录被删除后仍可交接并恢复宿主目录', async () => {
@@ -1195,7 +1198,8 @@ test('跨目录绑定以生效目录展示任务，目录被删除后仍可交�
   writeState((s) => { s.conversations['conv-cross-recovery'] = { convId: 'conv-cross-recovery', workspace: gone, projectName: 'gone', model, sessionId: '' }; s.runs = {}; });
   let status = (await api('/api/status?' + new URLSearchParams({ workspace: current, convId: 'conv-cross-recovery' }))).data;
   assert.equal(status.workspace, gone); assert.equal(status.hostWorkspace, current); assert.equal(status.workspaceExists, true);
-  assert.equal(spawnSync('trash', [gone]).status, 0);
+  fs.rmSync(gone, { recursive: true });
+  assert.equal(fs.existsSync(gone), false);
   status = (await api('/api/status?' + new URLSearchParams({ workspace: current, convId: 'conv-cross-recovery' }))).data;
   assert.equal(status.workspace, gone); assert.equal(status.workspaceExists, false);
   const handoff = await api('/api/handoff', { workspace: gone, convId: 'conv-cross-recovery', sessionId: '' });
@@ -1248,6 +1252,27 @@ test('体检命令指向实际侧车目录，正确引用空格、单引号及�
   } finally { if (child.exitCode === null) { child.kill(); await new Promise((resolve) => child.once('exit', resolve)); } }
 });
 
+test('独立服务拒绝跨站、伪造 Host 和缺少防伪请求头的状态变更', async () => {
+  const request = headers => fetch(base + '/api/extend', { method: 'POST', headers, body: '{}' });
+  const crossSite = await request({ origin: 'https://attacker.example', 'content-type': 'text/plain', 'x-kimi-console-request': '1' });
+  assert.equal(crossSite.status, 403);
+  const forgedHost = await new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port: Number(new URL(base).port) }, () => {
+      socket.write('POST /api/extend HTTP/1.1\r\nHost: attacker.example\r\nContent-Type: text/plain\r\nX-Kimi-Console-Request: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}');
+    });
+    let response = '';
+    socket.on('data', chunk => { response += chunk; });
+    socket.on('end', () => resolve(Number(response.match(/^HTTP\/\d(?:\.\d)? (\d+)/)?.[1])));
+    socket.on('error', reject);
+  });
+  assert.equal(forgedHost, 403);
+  const missingHeader = await request({ origin: base, 'content-type': 'application/json' });
+  assert.equal(missingHeader.status, 403);
+  const valid = await request({ origin: base, 'content-type': 'application/json', 'x-kimi-console-request': '1' });
+  assert.equal(valid.status, 400);
+  assert.match((await valid.json()).error, /缺少当前对话 ID/);
+});
+
 test('分页界面保留首屏外绑定，可加载更多并兼容旧接口', browserOnly, async (t) => {
   const fixture = path.join(temp, 'sessions.json'), index = path.join(home, 'session_index.jsonl');
   const original = fs.readFileSync(fixture, 'utf8');
@@ -1286,7 +1311,7 @@ test('交接期间新绑定不被清除，兼容旧版无 revision 记录', asyn
     assert.equal(result.status, 409); assert.match(result.data.error, /绑定已变更/);
     const status = (await api(statusQuery('conv-handoff-race'))).data;
     assert.equal(status.binding.revision, 'new-binding'); assert.equal(status.workspace, other);
-  } finally { spawnSync('trash', [slow, slow + '.started']); }
+  } finally { for (const file of [slow, slow + '.started']) fs.rmSync(file, { force: true }); }
 });
 
 test('已确认跨模型续聊可重复同步，改目标后确认不沿用', browserOnly, async (t) => {
@@ -1841,7 +1866,9 @@ test('延时拒绝重复点击和跨对话请求，续跑拒绝已被替换的�
 test('本次任务和全工作区按需预览；原有修改、任务内提交、任务后修改与目录越界', async () => {
   const lib = await import('../skills/kimi/scripts/kimi-lib.mjs');
   const { captureDirty, storeRunPatches } = await import('../skills/kimi/scripts/run-patches.mjs');
-  const dir = makeRepo(path.join(temp,'review-diff'));
+  const actual = makeRepo(path.join(temp,'review-diff'));
+  const dir = path.join(temp,'review-diff-link');
+  fs.symlinkSync(actual, dir, 'dir');
   const file = path.join(dir,'tracked.txt');
   const committed = path.join(dir,'receipt.txt');
   const git = (...args) => {
@@ -1880,4 +1907,14 @@ test('本次任务和全工作区按需预览；原有修改、任务内提交�
   assert.equal(later.patch,undefined);
   for (const invalid of [{file:'untracked.txt'}, {file:'../outside'}, {convId:'other'}, {runId:'other'}])
     assert.equal((await diff(invalid)).status,400);
+});
+
+test('工作区 Diff 支持符号链接项目中的未跟踪文件预览', async () => {
+  const { workspaceDiff } = await import('../sidecars/kimi-console/diff.mjs');
+  const actual = makeRepo(path.join(temp, 'workspace-diff-target'));
+  const linked = path.join(temp, 'workspace-diff-link');
+  fs.symlinkSync(actual, linked, 'dir');
+  fs.writeFileSync(path.join(actual, 'untracked.txt'), '未跟踪内容\n');
+  const result = workspaceDiff({ dir: linked, lazy: true, file: 'untracked.txt' });
+  assert.match(result.files[0].patch, /\+未跟踪内容/);
 });

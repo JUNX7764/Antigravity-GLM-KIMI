@@ -22,7 +22,10 @@ after(() => {
   else process.env.KIMI_CODE_HOME = savedEnv.home;
   if (savedEnv.state === undefined) delete process.env.KIMI_COLLABORATOR_STATE_HOME;
   else process.env.KIMI_COLLABORATOR_STATE_HOME = savedEnv.state;
-  if (temp && spawnSync('trash', [temp]).status !== 0) console.error(`temporary fixtures retained: ${temp}`);
+  if (temp) {
+    try { fs.rmSync(temp, { recursive: true, force: true }); }
+    catch (error) { console.error(`temporary fixtures retained: ${temp} (${error.message})`); }
+  }
 });
 
 const write = (name, text) => {

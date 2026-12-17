@@ -263,6 +263,17 @@ function html() {
 // handler 抛出时把 HTTP 状态码一并带出去（例如升级被运行中任务拦截的 409）。
 // 用 httpStatus 而不是 status：正常结果里 status 是 git status 文本，不能拿来当状态码。
 async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ...e.data, ok: false, error: e.message, ...(e.status ? { httpStatus: e.status } : {}), ...(e.data ? { data: e.data } : {}) }; } }
+function validStandaloneRequest(req) {
+  try {
+    const base = new URL(`http://${req.headers.host}`);
+    if (base.href !== `${base.origin}/` || !['127.0.0.1', 'localhost'].includes(base.hostname)) return false;
+    if (req.headers.origin && new URL(req.headers.origin).origin !== base.origin) return false;
+    return req.method !== 'POST' || req.headers['x-kimi-console-request'] === '1';
+  } catch {
+    return false;
+  }
+}
+
 async function start() {
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp } = await import('sidecar_sdk');
@@ -273,6 +284,11 @@ async function start() {
   }
   if (process.env.KIMI_CONSOLE_STANDALONE !== '1') throw new Error('未检测到宿主环境；仅允许显式设置 KIMI_CONSOLE_STANDALONE=1 进行本地调试');
   const server = http.createServer(async (req, res) => {
+    if (!validStandaloneRequest(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: '拒绝非本机或未经确认的控制台请求' }));
+      return;
+    }
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/' && req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html()); return; }
     const route = routes[url.pathname];

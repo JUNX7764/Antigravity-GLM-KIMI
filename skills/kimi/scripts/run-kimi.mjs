@@ -82,6 +82,7 @@ import {
   suggestModels,
   syncActiveRun,
   syncRunBinding,
+  trashOrRemove,
   truncate,
   updateStatus,
   workspaceKey,
@@ -282,7 +283,7 @@ function pruneLogFiles() {
   const old = entries.slice(MAX_LOG_FILES).filter(e =>
     /^run-[\w-]+\.(?:stream\.jsonl|stderr\.log|patches\.json)$/.test(path.basename(e.file)) &&
     !live.some(r => path.basename(e.file).startsWith(r.runId + ".")));
-  if (old.length) spawnSync("trash", old.map(e => e.file), { timeout: 4000, stdio: "ignore" });
+  if (old.length) trashOrRemove(old.map(e => e.file));
 }
 
 // ---------------------------------------------------------------------------

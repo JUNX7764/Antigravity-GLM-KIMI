@@ -7,9 +7,11 @@ import { paths, parseGitStatus } from './kimi-lib.mjs';
 
 const oneFile = 256 * 1024;
 export function fileState(dir, name) {
-  const file = path.resolve(dir, name);
-  if (!file.startsWith(dir + path.sep)) return null;
   try {
+    const root = fs.realpathSync(dir);
+    const file = path.resolve(root, name);
+    const relative = path.relative(root, file);
+    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || fs.realpathSync(file) !== file) return null;
     return { file, size: stat.size, stamp: [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':') };

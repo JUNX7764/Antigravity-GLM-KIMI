@@ -153,7 +153,7 @@ function query(extra = {}) {
 }
 
 async function post(route, data) {
-  return api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace: state.status?.workspace || state.workspace, convId: state.convId, ...data }) });
+  return api(route, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Kimi-Console-Request': '1' }, body: JSON.stringify({ workspace: state.status?.workspace || state.workspace, convId: state.convId, ...data }) });
 }
 
 /* ----------------------------------------------------------------- 标签页 */
