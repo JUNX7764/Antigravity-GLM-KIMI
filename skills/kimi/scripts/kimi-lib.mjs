@@ -22,6 +22,7 @@
  */
 
 import fs from "node:fs";
+import { observeTask, taskNotice, taskSummary } from "./task-events.mjs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -883,7 +884,7 @@ export function readSessionIndex(opts = {}) {
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 export function isValidSessionId(sessionId) {
-  return SESSION_ID_RE.test(String(sessionId || ""));
+  return typeof sessionId === "string" && SESSION_ID_RE.test(sessionId);
 }
 
 /** 定位会话目录：先查 session_index.jsonl，再退回到 sessions 下按 <sessionId> 目录名扫描。 */
@@ -1144,7 +1145,13 @@ export function readFirstUserPrompt(sessionDir, { maxBytes = WIRE_HEAD_BYTES, ma
  * 读取会话最近若干回合的纯文本问答（供 show-session 与后续交接使用）。
  * 返回 [{ turnId, user, assistant, tools: [{ name, detail }], reason, durationMs, time }]。
  */
-export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}) {
+function keepEnds(text, limit) {
+  if (text.length <= limit) return text;
+  const split = Math.floor((limit - 5) / 2);
+  return text.slice(0, split) + "\n[…]\n" + text.slice(-(limit - 5 - split));
+}
+
+export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500, handoff = false } = {}) {
   const turns = new Map();
   // 同一回合的 turnId 在 turn.prompt 里是数字、在循环事件里是字符串，统一按字符串归并
   const getTurn = (turnId, time) => {
@@ -1152,12 +1159,32 @@ export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}
     if (!turns.has(key)) turns.set(key, { turnId, user: "", assistant: [], tools: [], reason: null, durationMs: null, time: time ?? null });
     return turns.get(key);
   };
-  for (const event of scanWire(sessionDir, { types: ["turn.prompt", "context.append_loop_event", "turn.ended"] })) {
+  let current;
+  const tests = new Map();
+  const checks = [];
+  for (const event of scanWire(sessionDir, { types: ["turn.prompt", "prompt.steered", "context.append_loop_event", "turn.ended", "task.terminated"] })) {
+    if (event.type === "turn.prompt") {
+      current = event.turnId;
+      if (handoff && event.origin?.kind === "task") getTurn(current, event.time).notification = true;
+    }
+    if (handoff && event.type === "prompt.steered" && (event.turnId ?? current) != null) {
+      const turn = getTurn(event.turnId ?? current, event.time);
+      const text = userInputText(event.content);
+      if (text) (turn.additions ||= []).push(text);
+    }
+    if (handoff && event.type === "task.terminated" && tests.has(event.info?.parentToolCallId)) {
+      tests.get(event.info.parentToolCallId).status = event.info.status === "completed" && !event.info.exitCode ? "通过" : "未通过";
+    }
     if (event.type === "turn.prompt" && event.origin?.kind === "user") {
       const text = userInputText(event.input);
       if (text) getTurn(event.turnId, event.time).user = text;
     } else if (event.type === "context.append_loop_event") {
       const inner = event.event;
+      if (handoff && inner?.type === "tool.result" && tests.has(inner.toolCallId)) {
+        const check = tests.get(inner.toolCallId);
+        if (inner.result?.isError) check.status = "未通过";
+        else if (!check.background && inner.result?.isError === false) check.status = "命令成功";
+      }
       if (!inner || inner.turnId === undefined) continue;
       const turn = getTurn(inner.turnId, event.time);
       if (inner.type === "content.part" && inner.part?.type === "text" && typeof inner.part.text === "string") {
@@ -1166,6 +1193,15 @@ export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}
         const args = isTable(inner.args) ? inner.args : {};
         const detail = str(pick(args, "command", "path", "file_path", "filePath", "pattern", "url", "query", "description"));
         turn.tools.push({ name: str(inner.name), detail: oneLine(detail, 120) });
+        // Report the command result only. Do not inject arbitrary shell output into the handoff.
+        if (handoff && inner.toolCallId && /^(Bash|Shell)$/.test(inner.name)) {
+          const kind = /(?:^|\s)(node --test|pytest|vitest|jest|swift test|go test|cargo test|(?:npm|pnpm|yarn) (?:run )?(?:test|build|lint|typecheck))\b/.exec(args.command)?.[1];
+          if (kind) {
+            const check = { kind, status: "待核实", background: !!args.run_in_background };
+            checks.push(check);
+            tests.set(inner.toolCallId, check);
+          }
+        }
       }
     } else if (event.type === "turn.ended") {
       const turn = getTurn(event.turnId, event.time);
@@ -1175,6 +1211,20 @@ export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}
     }
   }
 
+  if (handoff) {
+    const list = [...turns.values()].filter(t => !t.notification && (t.user || t.additions?.length));
+    const selected = list.slice(-maxTurns);
+    const latestText = list.at(-1)?.assistant.at(-1);
+    const additions = list.flatMap(t => t.additions || []);
+    return {
+      original: keepEnds(list[0]?.user || "", 1600),
+      additions: keepEnds(additions.join("\n"), 2400),
+      checks: checks.slice(-8).map(c => c.kind + " · " + c.status),
+      final: keepEnds(latestText || "", 2400),
+      turns: selected.map(t => ({ turnId: t.turnId, user: keepEnds(t.user, maxChars),
+        assistant: keepEnds(t.assistant.join("\n\n").trim(), maxChars), reason: t.reason })),
+    };
+  }
   return [...turns.values()]
     .filter((turn) => turn.user || turn.assistant.length || turn.tools.length)
     .sort((a, b) => (a.time || 0) - (b.time || 0))
@@ -1182,92 +1232,66 @@ export function readWireTurns(sessionDir, { maxTurns = 4, maxChars = 1500 } = {}
     .map((turn) => ({ ...turn, user: truncate(turn.user, maxChars), assistant: truncate(turn.assistant.join("\n\n").trim(), maxChars) }));
 }
 
-/**
- * 读取会话使用过的模型轨迹。
- * 优先级：最近一条 turn.ended.replyModel（对象 {provider, model}，旧协议无此字段）→ profile.bind.modelAlias → usage.record.model。
- */
+/** 以最近一次实际回复为准。usage 记录的是完整别名，replyModel 可能只有协议名。 */
 export function readSessionModelTrail(sessionDir) {
-  let lastReplyModel;
-  let lastAlias = "";
-  let lastUsageModel = "";
-  let turns = 0;
-  for (const event of scanWire(sessionDir, { types: ["turn.ended", "profile.bind", "usage.record"] })) {
+  let lastReplyModel = null, lastAlias = "", lastUsageModel = "", turns = 0;
+  for (const event of scanWire(sessionDir, { types: ["turn.ended", "profile.bind", "usage.record", "config.update"] })) {
     if (event.type === "turn.ended") {
-      turns += 1;
-      if (event.replyModel !== undefined && event.replyModel !== null) lastReplyModel = event.replyModel;
-    } else if (event.type === "profile.bind" && typeof event.modelAlias === "string") {
-      lastAlias = event.modelAlias;
-    } else if (event.type === "usage.record" && typeof event.model === "string") {
-      lastUsageModel = event.model;
+      turns++;
+      if (event.replyModel) lastReplyModel = event.replyModel;
+    } else if (event.type === "usage.record" && (!event.usageScope || event.usageScope === "turn") && event.model) {
+      lastUsageModel = str(event.model);
+      lastReplyModel = null;
+    } else if (event.modelAlias) {
+      lastAlias = str(event.modelAlias);
     }
   }
-  return { turns, lastReplyModel: lastReplyModel ?? null, lastAlias, lastUsageModel };
+  return { turns, lastReplyModel, lastAlias, lastUsageModel };
 }
 
-/**
- * 判定会话历史上实际回复的模型，并映射回 config.toml 里的 alias。
- * replyModel.model 是 provider 侧模型名（如 local/qwen4u），provider 是线路适配类型（openai/anthropic），
- * 与 config 的 provider 名不一定一致，所以以 model 名为主键匹配。
- */
+// Keep a one-way identity, never the URL or credentials, in persisted authorizations.
+export function modelRoute(model) {
+  return createHash("sha256").update(JSON.stringify([model.alias, model.model, model.provider, model.providerType,
+    model.isLocal, str(model.baseUrl).replace(/\/+$/, "")])).digest("hex");
+}
+
 export function resolveSessionModel(sessionDir, config) {
-  const trail = readSessionModelTrail(sessionDir);
-  if (trail.turns === 0) return { known: false, reason: "no-turns", turns: 0 };
-  const reply = trail.lastReplyModel;
-  if (reply) {
-    const modelId = str(isTable(reply) ? pick(reply, "model", "modelAlias") : reply);
-    const provider = isTable(reply) ? str(pick(reply, "provider")) : "";
-    const models = config.models;
-    const match =
-      models.find((m) => m.model === modelId && (m.providerType === provider || m.provider === provider)) ||
-      models.find((m) => m.model === modelId) ||
-      null;
-    if (modelId) {
-      return {
-        known: true,
-        source: "replyModel",
-        alias: match ? match.alias : null,
-        modelId,
-        providerType: match ? match.providerType : provider,
-        isLocal: match ? match.isLocal : null,
-        turns: trail.turns,
-      };
+  const { turns, lastReplyModel: reply, lastAlias, lastUsageModel } = readSessionModelTrail(sessionDir);
+  const modelId = str(isTable(reply) ? pick(reply, "model", "modelAlias") : reply);
+  const provider = str(reply?.provider);
+  const candidates = config.models.filter(m => m.model === modelId || m.alias === modelId);
+  const source = modelId ? "replyModel" : lastUsageModel ? "usage" : "profileBind";
+  const hint = lastUsageModel && lastUsageModel !== modelId ? lastUsageModel : lastAlias || lastUsageModel;
+  const hinted = findModel(config, hint);
+  const ambiguous = () => ({ known: false, alias: null, requiresConfirmation: true, reason: "unverifiable", modelId, turns });
+  let match = hinted;
+  if (modelId) {
+    const exact = candidates.filter(m => m.provider === provider);
+    // Kimi 的 provider 字段常为 openai，不能把协议名当作某条供应商线路。
+    const protocol = candidates.some(m => m.providerType === provider) || ["openai", "anthropic", "openai_responses"].includes(provider);
+    if (hinted && candidates.includes(hinted)) {
+      if (!protocol && provider && hinted.provider !== provider) return ambiguous();
+    } else {
+      if (lastUsageModel && lastUsageModel !== modelId) return ambiguous();
+      if (hint && !hinted && hint.includes("/")) return ambiguous();
+      const pool = provider && !protocol ? exact : candidates;
+      if (pool.length !== 1) return ambiguous();
+      match = pool[0];
     }
   }
-  const alias = trail.lastAlias || trail.lastUsageModel;
-  if (alias) {
-    const match = findModel(config, alias);
-    return {
-      known: true,
-      source: trail.lastAlias ? "profileBind" : "usage",
-      alias,
-      modelId: match ? match.model : null,
-      providerType: match ? match.providerType : "",
-      isLocal: match ? match.isLocal : null,
-      turns: trail.turns,
-    };
-  }
-  return { known: false, reason: "unverifiable", turns: trail.turns };
+  if (!match) return ambiguous();
+  return { known: true, source, alias: match.alias, modelId: match.model, provider: match.provider,
+    providerType: match.providerType, isLocal: match.isLocal, turns };
 }
 
-/**
- * 跨模型防串台：目标模型与会话最近一次回复模型不一致时应新开会话。
- * 返回 { ok, action: "resume"|"new-session", reason, sessionModel, targetModel, switchesCloudLocal }
- */
 export function checkSessionModelCompat(sessionDir, targetAlias, config) {
   const targetModel = findModel(config, targetAlias);
   const sessionModel = resolveSessionModel(sessionDir, config);
-  const base = { sessionModel, targetModel };
-  if (!sessionModel.known) return { ok: true, action: "resume", reason: sessionModel.reason, ...base };
-  const same =
-    sessionModel.alias !== null
-      ? sessionModel.alias === targetModel?.alias
-      : targetModel && sessionModel.modelId
-        ? sessionModel.modelId === targetModel.model
-        : null;
-  if (same === true) return { ok: true, action: "resume", reason: "same-model", ...base };
-  if (same === null) return { ok: true, action: "resume", reason: "unverifiable", ...base };
-  const switchesCloudLocal = sessionModel.isLocal !== null && targetModel ? sessionModel.isLocal !== targetModel.isLocal : null;
-  return { ok: false, action: "new-session", reason: "model-mismatch", switchesCloudLocal, ...base };
+  const ok = !!targetModel && sessionModel.known && sessionModel.alias === targetModel.alias &&
+    sessionModel.provider === targetModel.provider && sessionModel.isLocal === targetModel.isLocal;
+  return { ok, action: ok ? "resume" : "new-session", sessionModel, targetModel,
+    reason: ok ? "same-model" : sessionModel.known ? "model-mismatch" : "unverifiable",
+    switchesCloudLocal: sessionModel.known && targetModel ? sessionModel.isLocal !== targetModel.isLocal : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,6 +1502,60 @@ export function readStreamLog(file) {
 // 状态文件（原子读写 + 互斥锁）
 // ---------------------------------------------------------------------------
 
+export function appendTaskReport(run) {
+  if (!run.sessionId) return run;
+  try {
+    const dir = findSessionDir(run.sessionId);
+    if (!dir) return run;
+    const tasks = new Map();
+    for (const e of scanWire(dir, { types: ["task.started", "task.terminated"] })) observeTask(tasks, e);
+    const counts = taskSummary(tasks, run.startedAt, run.finishedAt);
+    if (counts.done + counts.running + counts.failed) run.background = counts;
+    const notice = taskNotice(counts);
+    if (notice) {
+      run.warnings = [...(run.warnings || []), notice];
+      if (run.status === "done") run.step = "执行结束，后台命令待核查";
+    }
+  } catch { /* Missing or rotating wire records must not lose the primary result. */ }
+  return run;
+}
+
+/** Continuing is only valid against the same binding and the latest interrupted task. */
+export function continuationTarget(status, convId, workspace, runId) {
+  const binding = getConversation(status, convId);
+  if (!binding || !convId || !sameDir(binding.workspace, workspace)) return null;
+  const matches = r => normalizeConvId(r.convId) === convId && sameDir(r.workspace, workspace);
+  const run = latestFinishedRun(status, matches);
+  if (!run || run.runId !== runId || !["stopped","timeout","orphaned","failed"].includes(run.status) ||
+      !isValidSessionId(run.sessionId) || binding.sessionId !== run.sessionId || binding.model !== run.model ||
+      binding.permissionMode !== run.permissionMode || binding.forceResumeApproval || run.intercepted ||
+      (run.finishedRevision && run.finishedRevision !== binding.revision) ||
+      (run.route && binding.route && run.route !== binding.route) ||
+      activeRuns(status).some(matches)) return null;
+  return run;
+}
+
+export function runDeadline(run) {
+  const hard = run.deadlineAt || Infinity;
+  const idle = run.idleMs ? (run.lastActivityAt || run.startedAt) + run.idleMs + (run.idleGraceMs || 0) : Infinity;
+  return { at: Math.min(hard, idle), reason: idle < hard ? "idle" : "total" };
+}
+
+export function extendDeadline(status, convId, workspace, runId, expected, now = Date.now()) {
+  const run = status.runs[runId];
+  const binding = getConversation(status, convId);
+  if (!convId || !run || run.status !== "running" || run.stopRequested || run.supervised === false ||
+      normalizeConvId(run.convId) !== convId || !sameDir(run.workspace, workspace) ||
+      (binding && !sameDir(binding.workspace, workspace)) || !isPidAlive(run.supervisorPid) ||
+      !run.deadlineAt || expected !== run.deadlineAt || runDeadline(run).at <= now) {
+    throw new Error("任务已变更或已到期，请刷新状态");
+  }
+  run.deadlineAt += 900000;
+  run.idleGraceMs = (run.idleGraceMs || 0) + 900000;
+  syncActiveRun(status);
+  return run.deadlineAt;
+}
+
 export function emptyStatus() {
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
@@ -1643,13 +1721,12 @@ export function syncActiveRun(status) {
  * 收口“监督进程已不在”的遗留任务：Kimi 进程与监督进程都不在了，却没人写回退出码。
  * finalize(run) 返回收口后的记录；这里只改内存中的 status，由调用方负责落盘。
  */
-export function reconcileStaleRuns(status, finalize, { maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+export function reconcileStaleRuns(status, finalize) {
   const changed = [];
   for (const run of activeRuns(status)) {
     const kimiAlive = run.pid ? isPidAlive(run.pid) : false;
     const supervisorAlive = run.supervisorPid ? isPidAlive(run.supervisorPid) : false;
-    const tooOld = maxAgeMs > 0 && Date.now() - (run.startedAt || Date.now()) > maxAgeMs;
-    if (!tooOld && (kimiAlive || supervisorAlive)) continue;
+    if (kimiAlive || supervisorAlive) continue;
     const finished = finalize(run);
     status.runs[run.runId] = finished;
     changed.push(finished);
@@ -1708,16 +1785,13 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   };
 }
 
-const DEFAULT_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-/** 无锁筛选“监督进程与 Kimi 都已不在（或早已超过上限）”的候选遗留任务。 */
-export function selectOrphanCandidates(status, { maxAgeMs = DEFAULT_ORPHAN_MAX_AGE_MS } = {}) {
+/** 超长任务只要仍有执行或监督进程，就不能按遗留任务补采。 */
+export function selectOrphanCandidates(status) {
   const candidates = [];
   for (const run of activeRuns(status)) {
     const kimiAlive = run.pid ? isPidAlive(run.pid) : false;
     const supervisorAlive = run.supervisorPid ? isPidAlive(run.supervisorPid) : false;
-    const tooOld = maxAgeMs > 0 && Date.now() - (run.startedAt || Date.now()) > maxAgeMs;
-    if (!tooOld && (kimiAlive || supervisorAlive)) continue;
+    if (kimiAlive || supervisorAlive) continue;
     candidates.push(run);
   }
   return candidates;
@@ -1734,7 +1808,7 @@ export function reconcileRuns() {
     const snapshot = readStatus();
     const candidates = selectOrphanCandidates(snapshot);
     if (!candidates.length) return [];
-    const computed = candidates.map((run) => ({ source: run, finished: finalizeOrphan(run) }));
+    const computed = candidates.map((run) => ({ source: run, finished: appendTaskReport(finalizeOrphan(run)) }));
     return updateStatus((status) => {
       const changed = [];
       for (const { source, finished } of computed) {
@@ -1749,7 +1823,7 @@ export function reconcileRuns() {
         // 期间被别的进程写过（监督进程还在收口、或已被 stop 收口）：不覆盖
         if ((tracked.updatedAt || 0) !== (source.updatedAt || 0)) continue;
         status.runs[source.runId] = finished;
-        if (finished.status === "done" && finished.sessionId) syncRunBinding(status, finished);
+        if (isValidSessionId(finished.sessionId)) syncRunBinding(status, finished);
         changed.push(finished);
       }
       if (changed.length) {
@@ -1839,12 +1913,14 @@ export function setConversation(status, convId, binding = {}) {
 export function syncRunBinding(status, run) {
   if (!run.bindingRevision) return;
   const saved = getConversation(status, run.convId);
-  if (saved?.revision !== run.bindingRevision) return;
-  setConversation(status, run.convId, {
+  if (saved?.revision !== run.bindingRevision || !isValidSessionId(run.sessionId)) return;
+  const synced = setConversation(status, run.convId, {
+    route: run.route,
     workspace: run.workspace, projectName: run.projectName, model: run.model,
     permissionMode: run.permissionMode, effort: run.effort || null,
     sessionId: run.sessionId || null, sessionTitle: run.sessionId === saved.sessionId ? saved.sessionTitle : null,
   });
+  run.finishedRevision = synced.revision;
 }
 
 export function clearConversation(status, convId) {
@@ -2198,7 +2274,7 @@ export function summarizeRunGit(workspace, baseline, after, fingerprint) {
 function fileFingerprint(dir, filePath) {
   try {
     const stat = fs.statSync(path.join(dir, filePath));
-    return `${Math.trunc(stat.mtimeMs)}:${stat.size}`;
+    return [stat.mtimeMs, stat.ctimeMs, stat.size, stat.ino].join(":");
   } catch {
     return "missing";
   }

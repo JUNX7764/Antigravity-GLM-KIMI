@@ -2115,3 +2115,15 @@
     white-space: nowrap;
   }
 }
+
+@layer components {
+  .run-actions, .context-meter { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .run-actions:not(:has(:not([hidden]))) { display: none; }
+  .run-actions .btn { margin-inline-start: auto; }
+  .context-meter progress { height: 5px; min-width: 60px; flex: 1; accent-color: var(--c-accent); }
+  .context-meter[data-high="true"] progress { accent-color: var(--c-warn); }
+  .context-meter[data-high="true"] .hint, .action-status:is([data-status="pending"],[data-status="running"]) { color: var(--c-warn); }
+  .action-status:is([data-status="timeout"],[data-status="stopped"]) { color: var(--c-danger); }
+  #diffScopes { margin-bottom: 8px; }
+  .diff-file .diff-nums[hidden] { display: none; }
+}

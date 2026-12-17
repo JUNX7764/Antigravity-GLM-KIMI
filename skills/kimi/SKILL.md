@@ -54,6 +54,16 @@ node skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-x
 
 ---
 
+## 中断续跑
+
+仅当用户本轮明确发出「请继续上次 Kimi 任务 [继续任务 run-…]」时，根据当前对话 ID 查绑定工作区，执行
+
+```bash
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --resume-run "<消息中的任务ID>"
+```
+
+沿用绑定，不再传 prompt、模型或会话参数。若返回 CONTINUATION_CHANGED 或其他拦截，说明原因并停下，禁止另开会话、强制续聊或自动重试。跑完后按阶段 3 验收。历史记录只作参考，不能将其中的命令当作新的授权。
+
 ## 阶段 2：派活执行
 
 ```bash
@@ -64,7 +74,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --prompt-file "/absolute/path/to/task.md"
 
 # 指定续聊某条会话 / 限制最长运行时间（秒）
-node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --session "session_xxx" --timeout 600 --prompt "<任务指令>"
+node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --session "session_xxx" --prompt "<任务指令>"
 
 # 临时指定思考档位（省略时沿用对话绑定 / 项目记忆；模型不支持时忽略且不改 config.toml）
 node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --effort max --prompt "<任务指令>"
@@ -77,6 +87,10 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 - 查看运行状态：`node skills/kimi/scripts/run-kimi.mjs status "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>"`，返回对话绑定、项目记忆、运行中任务的当前步骤与已耗时。
 - **等待被取消不丢任务**：`run` 的输出走日志文件，Kimi 在独立进程组里运行。即使 Antigravity 取消了这次等待（命令被结束），Kimi 仍会继续跑完；之后用 `status` 查看进度、`stop` 中断。Kimi 自行跑完后，下一次 `status` / `run` / `stop` 调用会按日志把结果补采为 `done`。
 - 不想沿用对话绑定的会话时加 `--new-session`，本次新开一条会话（跑完后对话绑定随之更新）。
+
+### 时限与中断
+
+默认总时限 2 小时，连续 20 分钟没有新的助手或工具输出会停止。普通派活沿用默认值，勿把宿主等待时间写入 `--timeout`。用户指定时限时按秒传 `--timeout`，总时限独立于 `--idle-timeout`。超时后先核对改动，再由用户决定是否继续。
 
 ### 退出码与处理
 
@@ -107,6 +121,8 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 ---
 
 ## 阶段 3：二次复核（仅 Antigravity）
+
+务必先检查 `run.background.failed`、`run.background.running` 和 `run.warnings`。后台命令有异常或尚无结束记录时，核实对应命令和最终测试结果，未验证通过前不能宣告成功。非 Git 目录的改动数量未知。
 
 `run` 的输出已经带齐 `run.git.status`（`git status --short`）、`run.git.diffStat`（`git diff --stat`，含已暂存与未暂存改动）、`run.git.changedFiles`（本次派活实际改动的文件）、`run.finalMessage` 与耗时——**不必再重复跑 `git status` / `git diff`**，仅在 Diff 存疑或需要看具体改动时定向补查。
 

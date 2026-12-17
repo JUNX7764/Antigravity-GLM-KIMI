@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { iterLines, oneLine, str, toInt, truncate, userInputText } from '../../skills/kimi/scripts/kimi-lib.mjs';
 
+import { observeTask, turnUsage } from '../../skills/kimi/scripts/task-events.mjs';
+
 const indexes = new Map();
 
 function parse(line) {
@@ -17,8 +19,16 @@ function roundIndex(file, stat) {
   // Only resume at a complete newline. A trailing fragment may finish on the next poll.
   const append = same && stat.size > prev.size && prev.complete;
   const rounds = append ? prev.rounds : [];
+  const tasks = append ? prev.tasks : new Map();
+  let usage = append ? prev.usage : null;
   let offset = append ? prev.size : 0;
   for (const line of iterLines(file, { startOffset: offset, endOffset: stat.size })) {
+    if (/"(?:task.started|task.terminated|usage.record|profile.bind|config.update)"/.test(line)) {
+      const e = parse(line);
+      if (e?.type === 'task.started' || e?.type === 'task.terminated') observeTask(tasks, e);
+      if (e?.type === 'usage.record' && e.usageScope === 'turn') usage = turnUsage(e);
+      if ((e?.type === 'profile.bind' || e?.type === 'config.update') && e.modelAlias && usage?.model !== e.modelAlias) usage = null;
+    }
     if (line.includes('"turn.prompt"')) {
       const e = parse(line);
       if (e?.type === 'turn.prompt' && e.turnId != null) {
@@ -29,7 +39,7 @@ function roundIndex(file, stat) {
     offset += Buffer.byteLength(line) + 1;
   }
   const { ino, dev, size, ctimeMs } = stat;
-  const index = { ino, dev, size, ctimeMs, complete: offset === size, rounds };
+  const index = { ino, dev, size, ctimeMs, complete: offset === size, rounds, tasks, usage };
   indexes.delete(file);
   indexes.set(file, index);
   if (indexes.size > 4) indexes.delete(indexes.keys().next().value);
@@ -66,7 +76,7 @@ function toolDetail(name, args) {
     args.skill, args.title, args.description, args.url].find((v) => typeof v === 'string' && v.trim()) || '';
 }
 
-function readRound(file, round, endOffset) {
+function readRound(file, round, endOffset, tasks) {
   const events = [], calls = new Map();
   let reason = '', clipped = false, budget = 1024 * 1024;
   const add = (event, text, limit = 512 * 1024) => {
@@ -111,13 +121,22 @@ function readRound(file, round, endOffset) {
         const call = message
           ? add({ type: 'request', time, name, peer: message.peer }, message.text || args.description || name)
           : add({ type: 'tool', time, name }, toolDetail(name, args), 2048);
-        if (key) calls.set(key, { call, background: message?.background });
+        const task = key && tasks.get(key);
+        if (task && name === 'Bash' && task.startedAt >= round.time) {
+          call.status = task.status;
+          call.durationMs = task.durationMs;
+          call.background = true;
+          if (task.exit != null) call.exitCode = task.exit;
+        } else if (key) {
+          if (name === 'Bash' && args.run_in_background) call.background = true;
+          calls.set(key, { call, background: message?.background });
+        }
       } else if (inner.type === 'tool.result' && calls.has(key)) {
         // Results usually have no turnId. Parallel calls may finish out of order.
         const { call, background } = calls.get(key);
         calls.delete(key);
         const result = inner.result || {};
-        call.status = result.isError ? 'error' : 'done';
+        call.status = result.isError ? 'error' : call.background ? 'pending' : 'done';
         call.durationMs = toInt(result.durationMs);
         // Never send generic tool output (file contents, etc.) to the conversation.
         if (call.type === 'request') {
@@ -151,6 +170,7 @@ export function readActivity(dir, turnId, runs, previousVersion) {
   return {
     version, rounds: rounds.map(({ id, time, title }) => ({ id, time, title })),
     turnId: round.id, runId: run?.runId, delegated: !!run?.convId,
-    ...readRound(file, round, rounds[i + 1]?.offset ?? stat.size),
+    usage: index.usage,
+    ...readRound(file, round, rounds[i + 1]?.offset ?? stat.size, index.tasks),
   };
 }

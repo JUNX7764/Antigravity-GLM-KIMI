@@ -32,6 +32,7 @@ const state = {
   status: null,
   statusRequest: 0,
   diffRequest: 0,
+  diffScope: 'task',
   modelScope: 'all',
   logScope: 'all',
   diff: null,
@@ -169,7 +170,7 @@ function selectTab(name, focus = false) {
     panel.hidden = !selected;
     if (selected && focus) tab.focus();
   }
-  if (name === 'task') updateLatest();
+  if (name === 'task') { updateLatest(); loadConversation(); }
   if (name === 'diff' && !state.diff) loadDiff().catch((e) => notice(e.message, 'error'));
 }
 
@@ -394,7 +395,7 @@ function selectSession(id) {
 function modelDiffers(session) {
   const last = session?.lastModel;
   const model = currentModel();
-  return !!last?.known && (last.alias ? last.alias !== model?.alias : !!last.modelId && last.modelId !== model?.model);
+  return !!last?.requiresConfirmation || (!!last?.known && (last.alias ? last.alias !== model?.alias : !!last.modelId && last.modelId !== model?.model));
 }
 
 function newSessionRow() {
@@ -494,7 +495,7 @@ function checkMismatch() {
   $('forceRow').hidden = !different || approved;
   if (!different || approved) $('force').checked = false;
   if (different) {
-    $('mismatch').textContent = approved ? `该会话与当前模型不同，已确认下一次强制续聊。` : `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
+    $('mismatch').textContent = approved ? `该会话与当前模型不同，已确认下一次强制续聊。` : last.requiresConfirmation ? '无法确认历史模型的供应商或线路，默认新开会话。确认允许将历史交给当前模型时才勾选强制续聊。' : `该会话上次使用 ${last.alias || last.modelId}，与当前模型不同，默认新开会话；勾选「强制续聊」可保留。`;
     if (approved && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
     if (!approved && !$('force').checked && state.selected) { state.rejected = state.selected; state.selected = ''; }
     if ($('force').checked && state.rejected) { state.selected = state.rejected; state.rejected = ''; }
@@ -511,7 +512,7 @@ function checkMismatch() {
   const disabled = invalid || !state.initialized || state.submitting || !!(state.selected && !selectedSession);
   $('apply').disabled = disabled || !currentModel();
   const boundRecovery = state.status?.workspaceExists === false && !!state.status?.binding && state.selected === (state.status.binding.sessionId || '');
-  $('handoff').disabled = boundRecovery ? (!state.initialized || state.submitting) : disabled;
+  $('handoff').disabled = !!state.status?.activeRun || (boundRecovery ? (!state.initialized || state.submitting) : disabled);
   // 只同步选中项，避免键盘切换时重建整个列表，丢失焦点和滚动位置。
   for (const row of $('sessions').querySelectorAll('.session')) {
     row.querySelector('input').checked = row.dataset.sessionId === state.selected;
@@ -620,7 +621,7 @@ function paintHealth(h) {
   $('cliDot').dataset.tone = cliOk ? 'ok' : 'bad';
   $('localDot').dataset.tone = h.local ? 'ok' : 'bad';
   $('healthDot').dataset.tone = cliOk ? (h.local ? 'ok' : 'warn') : 'bad';
-  $('cliNote').textContent = [cliOk ? '配置与 CLI 可用' : (h.configError || '配置或 CLI 不可用'), h.loginNote].filter(Boolean).join('；');
+  $('cliNote').textContent = [cliOk ? ['CLI', state.status?.cliCapabilities?.kimiVersion, '· 配置可用'].filter(Boolean).join(' ') : (h.configError || '配置或 CLI 不可用'), h.loginNote].filter(Boolean).join('；');
   $('localHealthNote').textContent = h.local ? '本地服务已响应' : '本地 8001 未响应';
   renderLocalNote();
 }
@@ -702,16 +703,43 @@ function paintRunChanges(run) {
   }));
 }
 
+function paintUsage() {
+  const usage = activity.data?.usage;
+  const model = state.models.find(m => m.alias === usage?.model);
+  const limit = model?.maxContextSize;
+  const meter = $('contextMeter');
+  meter.hidden = !usage?.tokens || !limit || !activity.session || !!activity.turnId || activity.session !== (state.status?.activeRun?.sessionId || state.status?.binding?.sessionId || state.status?.lastRun?.sessionId);
+  if (meter.hidden) return;
+  const percent = Math.round(100 * usage.tokens / limit);
+  const high = percent >= 85;
+  meter.dataset.high = String(high);
+  $('usageLabel').textContent = '上次上下文约 ' + percent + '%' + (high ? ' · 接近上限，建议压缩或新开会话' : '');
+  meter.title = usage.tokens.toLocaleString() + ' / ' + limit.toLocaleString() + ' tokens · 最近一次主会话输入、缓存与输出合计';
+  $('usageProgress').value = Math.min(100, percent);
+}
+
+function paintClock(run) {
+  const left = $('timeRemaining');
+  const supervised = run?.status === 'running' && run.supervised !== false && !run.stopRequested;
+  const idle = run?.idleMs ? run.lastActivityAt + run.idleMs + (run.idleGraceMs || 0) : Infinity;
+  const total = run?.deadlineAt || Infinity;
+  const end = Math.min(idle, total);
+  left.hidden = !supervised || !Number.isFinite(end);
+  if (!left.hidden) left.textContent = (idle < total ? '无进展时限' : '总时限') + '剩余 ' + formatDuration(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
+  $('extendRun').hidden = !supervised || !run.deadlineAt || end <= Date.now() || run.convId !== state.convId;
+}
+
 function paintRun(data) {
-  const run = data.activeRun || data.lastRun;
   const active = !!data.activeRun;
   $('stop').hidden = !active;
   $('runProgress').hidden = !active;
   $('taskDot').hidden = !active;
   const matchingFinishedRun = data.lastRun && (!data.binding ||
     (data.binding.sessionId || '') === (data.lastRun.sessionId || '')) ? data.lastRun : null;
-  const tabStatus = active ? '运行中' :
-    matchingFinishedRun?.status === 'orphaned' ? '已结束' : (RUN_STATUS_TEXT[matchingFinishedRun?.status] || '');
+  const run = data.activeRun || matchingFinishedRun;
+  const review = run?.status === 'done' && (run.background?.failed || run.background?.running);
+  const statusText = active ? '运行中' : review ? '待复核' : (RUN_STATUS_TEXT[run?.status] || run?.status || '');
+  const tabStatus = run?.status === 'orphaned' ? '已结束' : statusText;
   const badge = $('taskTabStatus');
   if (badge.textContent !== tabStatus) {
     badge.textContent = tabStatus;
@@ -719,11 +747,13 @@ function paintRun(data) {
   }
   badge.hidden = !tabStatus;
   paintRunChanges(active ? null : matchingFinishedRun);
+  paintClock(data.activeRun);
+  $('continueRun').hidden = !data.mayContinue;
+  $('continueRun').title = '沿用原会话，核对已修改文件后继续未完成的工作';
   $('runEmpty').hidden = !!run;
   $('goConfig').hidden = !!data.binding;
-  const statusText = active ? '运行中' : (RUN_STATUS_TEXT[run?.status] || run?.status || '');
   // 步骤和状态常常是同一句话（比如都是「已完成」），相同时只显示一次
-  const step = run?.step && run.step !== statusText ? run.step : '';
+  const step = !review && run?.step && run.step !== statusText ? run.step : '';
   const gitHint = run?.git?.isRepo === false ? 'Git 信息不可用，未统计文件改动' : '';
   $('run').textContent = run ? ([statusText, step, gitHint].filter(Boolean).join(' · ') || '暂无任务') : '暂无任务';
 
@@ -739,6 +769,7 @@ function paintRun(data) {
     // 计时器只改写数值节点，标签「耗时」不会被冲掉
     add('耗时', formatDuration(data.elapsedSeconds)).id = 'statElapsed';
     add('工具调用', String(run.toolCalls ?? 0));
+    if (active && run.lastActivityAt) add('距上次进展', formatDuration(Math.max(0, Math.round((Date.now() - run.lastActivityAt) / 1000))));
     if (run.exitCode !== null && run.exitCode !== undefined) add('退出码', String(run.exitCode));
     if (active) startRunTicker(data.activeRun.startedAt || (Date.now() - (data.elapsedSeconds || 0) * 1000));
     else stopRunTicker();
@@ -746,7 +777,10 @@ function paintRun(data) {
     stopRunTicker();
   }
 
-  const diagnostics = [run?.apiError?.message, run?.cliErrorLine, run?.intercepted ? '有高危动作被权限档位拦截。' : ''].filter(Boolean);
+  const diagnostics = [run?.background?.failed && ('后台命令异常 ' + run.background.failed + ' 项，请复核结果'),
+    run?.background?.running && ('尚有 ' + run.background.running + ' 项后台命令未收到结束记录'),
+    run?.supervised === false && active && '等待已取消，任务仍在后台执行，原计时器已停止。',
+    run?.apiError?.message, run?.cliErrorLine, run?.intercepted ? '有高危动作被权限档位拦截。' : ''].filter(Boolean);
   $('runDiagnostics').hidden = diagnostics.length === 0;
   $('runDiagnosticsText').textContent = diagnostics.join('\n');
   $('runDiagnosticsText').style.whiteSpace = 'pre-wrap';
@@ -933,7 +967,7 @@ function missingResult() {
 }
 
 function actionStatus(event) {
-  const status = event.status === 'error' ? '失败' : event.status === 'done' ? '完成' : missingResult();
+  const status = ({ error: '失败', done: '完成', running: '后台运行中', pending: '待核实', stopped: '已停止', timeout: '已超时' })[event.status] || missingResult();
   const label = el('span', 'action-status', status);
   label.dataset.status = event.status || 'unknown';
   return label;
@@ -944,6 +978,7 @@ function actionDetail(event, includeStatus = false) {
   const meta = el('div', 'action-meta');
   meta.append(eventTime(event.time), el('span', '', event.name));
   if (Number.isFinite(event.durationMs)) meta.append(el('span', '', event.durationMs + ' ms'));
+  if (Number.isInteger(event.exitCode)) meta.append(el('span', '', '退出码 ' + event.exitCode));
   if (includeStatus) meta.append(actionStatus(event));
   detail.append(meta);
   if (event.text) detail.append(el('code', '', event.text));
@@ -966,7 +1001,7 @@ function actionGroup(events) {
     const name = actionName(event);
     counts.set(name, (counts.get(name) || 0) + 1);
   }
-  const failed = events.filter((e) => e.status === 'error').length;
+  const failed = events.filter((e) => ['error', 'stopped', 'timeout'].includes(e.status)).length;
   const pending = events.filter((e) => !e.status).length;
   const details = el('details', 'action-group');
   const summary = el('summary');
@@ -980,6 +1015,8 @@ function actionGroup(events) {
   info.append(el('span', 'action-names', names.join(' · ')));
   if (failed) info.append(el('span', 'action-error', failed + ' 次失败'));
   if (pending) info.append(el('span', 'action-wait', pending + ' 次' + missingResult()));
+  if (events.some(e => e.status === 'running')) info.append(el('span', 'action-wait', '后台运行中'));
+  if (events.some(e => e.status === 'pending')) info.append(el('span', 'action-wait', '待核实'));
   const filesOnly = events.every((event) => /^(读取|修改|写入)$/.test(actionName(event)));
   const files = filesOnly ? [...new Set(events.map(actionTarget).filter(Boolean))] : [];
   const target = filesOnly ? files.slice(0, 3).join('、') + (files.length > 3 ? ' 等 ' + files.length + ' 个文件' : '')
@@ -1012,6 +1049,7 @@ function activityRows(data) {
 }
 
 function renderActivity() {
+  paintUsage();
   const box = $('conversation');
   const data = activity.data;
   if (!data) return;
@@ -1060,18 +1098,6 @@ function renderActivity() {
   if (!nodes.length) nodes.push(el('p', 'hint', activity.scope === 'tools' ? '这一轮还没有工具操作。' :
     state.status?.activeRun && !activity.turnId ? '等待 Kimi 写入对话记录…' : '这一轮没有可展示的消息。'));
   if (data.clipped) nodes.push(el('p', 'hint', '这一轮记录过长，已省略后续内容。'));
-  const run = state.status?.lastRun;
-  if (data.runId && data.runId === run?.runId && run.git?.changedFiles?.length && activity.scope !== 'chat') {
-    const files = el('details', 'activity-files');
-    files.open = !!box.querySelector('.activity-files[open]');
-    files.append(el('summary', '', '本轮改动 ' + run.git.changedFiles.length + ' 个文件'));
-    for (const file of run.git.changedFiles) files.append(el('code', '', file));
-    const diff = el('button', 'btn btn-quiet', '查看工作区 Diff →');
-    diff.type = 'button';
-    diff.addEventListener('click', () => selectTab('diff', true));
-    files.append(diff);
-    nodes.push(files);
-  }
   box.dataset.scope = activity.scope;
   box.replaceChildren(...nodes);
   if (focused?.isConnected) focused.focus({ preventScroll: true });
@@ -1480,7 +1506,7 @@ function renderPatch(file) {
   code.tabIndex = 0;
   code.setAttribute('aria-label', `${file.path} 的改动内容`);
   if (file.binary) { code.textContent = '二进制文件，不展示内容。'; return code; }
-  if (!file.patch) { code.textContent = '没有可展示的补丁内容。'; return code; }
+  if (!file.patch) { code.textContent = file.note || (file.lazy ? '正在读取…' : '没有可展示的补丁内容。'); return code; }
   for (const line of String(file.patch).split('\n')) {
     const row = el('span', 'diff-line', line || ' ');
     row.dataset.type = line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('@@') ? 'hunk' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : 'ctx';
@@ -1513,7 +1539,27 @@ function diffFileRow(file) {
     copy(file.path, '已复制文件路径');
   });
   summary.append(status, pathBox, nums, copyPath);
+  if (state.diff?.runId) nums.hidden = true;
   details.append(summary, renderPatch(file));
+  if (file.lazy) {
+    const task = state.diff?.runId;
+    const route = '/api/diff?' + query({ lazy: '1', file: file.path, ...(task ? { runId: task } : {}) });
+    let pending = false;
+    details.addEventListener('toggle', async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      try {
+        const data = await api(route);
+        const patch = data.files?.find(item => item.path === file.path);
+        if (!patch || data.runId !== task) throw new Error('文件已变更，请刷新');
+        if (!details.isConnected) return;
+        details.querySelector('pre').replaceWith(renderPatch(patch));
+      } catch (e) {
+        pending = false;
+        details.querySelector('pre').textContent = e.message;
+      }
+    });
+  }
   return details;
 }
 
@@ -1526,7 +1572,7 @@ function renderDiffFiles(files) {
 
   for (const [index, file] of files.entries()) {
     const old = previous.get(file.path);
-    const signature = JSON.stringify(file);
+    const signature = JSON.stringify([state.diff?.runId, file]);
     const row = old?.diffSignature === signature ? old : diffFileRow(file);
     if (row !== old) {
       row.diffPath = file.path;
@@ -1563,6 +1609,7 @@ function renderDiff() {
   count.textContent = String(files.length);
   $('diffSummary').textContent = !data ? '暂无改动'
     : !data.isRepo ? '当前目录不是 Git 仓库'
+    : data.runId ? '本次任务 · ' + files.length + ' 个文件'
       : `${files.length} 个文件 · +${summary.added} −${summary.deleted}${data.partial ? ' · 新增行仅部分统计' : ''}${data.truncated ? ' · 部分补丁未展示' : ''}`;
   renderDiffFiles(files);
   $('diff').hidden = files.length > 0;
@@ -1577,9 +1624,15 @@ async function loadDiff() {
   const request = ++state.diffRequest;
   let diff;
   try {
-    diff = await api('/api/diff?' + query());
+    const current = state.status;
+    const last = current?.lastRun;
+    const available = last?.git?.isRepo && Array.isArray(last.git.changedFiles) &&
+      (!current.binding || current.binding.sessionId === last.sessionId) && !current.activeRun;
+    $('diffScopes').hidden = !available;
+    const runId = available && state.diffScope === 'task' ? last.runId : null;
+    diff = await api('/api/diff?' + query({ lazy: '1', ...(runId ? { runId } : {}) }));
   } catch (error) {
-    if (request === state.diffRequest) throw error;
+    if (request === state.diffRequest) { state.diff = null; renderDiff(); throw error; }
     return;
   }
   if (request !== state.diffRequest) return;
@@ -1634,6 +1687,7 @@ function paintStatus(data, refreshAll) {
   const runId = run?.runId || '';
   const changed = directoryChanged || activity.session !== sessionId || activity.runId !== runId || !previous;
   if (changed) resetActivity(sessionId, runId);
+  paintUsage();
   renderLogs(run);
   if (changed || finished || refreshAll) loadConversation(true);
   else if (data.activeRun && state.tab === 'task' && !activity.turnId) loadConversation();
@@ -1654,9 +1708,14 @@ async function poll(refreshAll = false) {
       if (request !== state.statusRequest) return;
     }
     const hadStatus = !!state.status;
+    const previousRun = state.status?.activeRun;
+    if (state.status?.workspace !== data.workspace) {
+      state.diffScope = 'task';
+      document.querySelector('input[name="diffScope"][value="task"]').checked = true;
+    }
     // 后台任务只更新标签上的状态，不替用户切页。
     const { finished, bindingChanged, directoryChanged } = paintStatus(data, refreshAll);
-    if (refreshAll || !hadStatus || finished || directoryChanged) loadDiff().catch((e) => notice(e.message, 'error'));
+    if (refreshAll || !hadStatus || finished || bindingChanged || directoryChanged || (!!previousRun !== !!data.activeRun)) loadDiff().catch((e) => notice(e.message, 'error'));
     if (refreshAll || !hadStatus || finished || bindingChanged) loadSessions(false, true).catch((e) => notice(e.message, 'error'));
   } catch (e) {
     if (request === state.statusRequest) notice(e.message, 'error');
@@ -1723,7 +1782,7 @@ async function deliver(message, completed) {
 }
 
 async function action(button, task) {
-  const submitting = button === $('apply') || button === $('handoff');
+  const submitting = [ $('apply'), $('handoff'), $('continueRun') ].includes(button);
   if (submitting) {
     if (state.submitting) return;
     state.submitting = true;
@@ -1938,7 +1997,28 @@ function bindEvents() {
     copy((run?.logs || []).map((l) => logEntry(l).text).join('\n'), '已复制日志');
   });
   $('copyError').addEventListener('click', () => copy($('runDiagnosticsText').textContent, '已复制报错'));
-  $('runChangesDiff').addEventListener('click', () => selectTab('diff', true));
+  $('runChangesDiff').addEventListener('click', () => {
+    state.diffScope = 'all';
+    document.querySelector('input[name="diffScope"][value="all"]').checked = true;
+    selectTab('diff', true);
+    loadDiff().catch(e => notice(e.message, 'error'));
+  });
+  $('diffScopes').addEventListener('change', e => {
+    state.diffScope = e.target.value;
+    loadDiff().catch(err => notice(err.message, 'error'));
+  });
+  $('extendRun').addEventListener('click', () => action($('extendRun'), async () => {
+    const run = state.status.activeRun;
+    await post('/api/extend', { runId: run.runId, deadlineAt: run.deadlineAt });
+    await poll();
+    notice('已延长 15 分钟', 'success');
+  }));
+  $('continueRun').addEventListener('click', () => action($('continueRun'), async () => {
+    const run = state.status.lastRun;
+    const result = await post('/api/continue', { runId: run.runId });
+    if (run.runId !== state.status?.lastRun?.runId || run.convId !== state.convId) throw new Error('当前任务已变更');
+    await deliver(result.message, '已生成继续任务指令');
+  }));
   $('diffRefresh').addEventListener('click', () => loadDiff().catch((e) => notice(e.message, 'error')));
   $('diffToggleAll').addEventListener('click', () => {
     state.diffExpanded = !state.diffExpanded;

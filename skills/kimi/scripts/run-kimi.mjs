@@ -23,15 +23,19 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
+import { captureDirty, storeRunPatches } from "./run-patches.mjs";
 import { createTaskHome, detectEffortSupport, planEffort, reapTaskHomes } from "./effort.mjs";
 
 import {
   DEFAULT_MODEL,
   PERMISSION_MODES,
   activeRuns,
+  appendTaskReport,
+  continuationTarget,
+  runDeadline,
   applyStderrLine,
   applyStreamEvent,
   belongsToConv,
@@ -55,6 +59,7 @@ import {
   isSameWorkspace,
   kimiBin,
   latestFinishedRun,
+  modelRoute,
   listProcesses,
   normalizeConvId,
   normalizeWorkspace,
@@ -94,7 +99,7 @@ const HEARTBEAT_MS = 2000;
 const STOP_GRACE_MS = 3000;
 const MAX_PROMPT_BYTES = 512 * 1024;
 const CLAIM_GRACE_MS = 120000;
-const MAX_LOG_FILES = 60;
+const MAX_LOG_FILES = 90;
 
 const SUBCOMMANDS = new Set(["run", "status", "stop", "bind", "show-session"]);
 const VALUE_FLAGS = new Set([
@@ -107,6 +112,8 @@ const VALUE_FLAGS = new Set([
   "session",
   "conv-id",
   "timeout",
+  "idle-timeout",
+  "resume-run",
   "run-id",
   "turns",
   "max-chars",
@@ -120,7 +127,8 @@ const SHORT_FLAGS = { "-m": "model", "-p": "prompt", "-S": "session", "-w": "wor
 const USAGE = `用法：
   run-kimi.mjs run <workspace> --model <alias> (--prompt <text> | --prompt-file <path>)
                   [--permission yolo|auto] [--effort <档位>] [--allow-auto] [--session <id>] [--force-resume]
-                  [--new-session] [--conv-id <id>] [--allow-concurrent] [--timeout <s>]
+                  [--new-session] [--conv-id <id>] [--allow-concurrent] [--timeout <s>] [--idle-timeout <s>]
+  run-kimi.mjs run <workspace> --conv-id <id> --resume-run <任务ID>
   run-kimi.mjs status [<workspace>] [--conv-id <id>] [--all]
   run-kimi.mjs stop [<workspace>] [--conv-id <id>] [--run-id <id>]  (至少一个范围)
   run-kimi.mjs stop --all
@@ -203,7 +211,7 @@ function sessionModelLabel(sessionModel) {
 /** 给 Gemini / 控制台看的精简运行记录；maxLogs > 0 时只保留末尾若干条日志，为 0 则不带日志。 */
 function publicRun(run, maxLogs = 20) {
   if (!run) return null;
-  const { gitFingerprint, bindingRevision, ...view } = run; // 文件指纹和绑定修订号仅供内部比对
+  const { gitFingerprint, bindingRevision, finishedRevision, route, ...view } = run; // 文件指纹和绑定修订号仅供内部比对
   if (!Array.isArray(view.logs)) return view;
   if (maxLogs > 0) view.logs = view.logs.slice(-maxLogs);
   else delete view.logs;
@@ -270,7 +278,11 @@ function pruneLogFiles() {
   } catch {
     return;
   }
-  for (const entry of entries.slice(MAX_LOG_FILES)) fs.rmSync(entry.file, { force: true });
+  const live = activeRuns(readStatus());
+  const old = entries.slice(MAX_LOG_FILES).filter(e =>
+    /^run-[\w-]+\.(?:stream\.jsonl|stderr\.log|patches\.json)$/.test(path.basename(e.file)) &&
+    !live.some(r => path.basename(e.file).startsWith(r.runId + ".")));
+  if (old.length) spawnSync("trash", old.map(e => e.file), { timeout: 4000, stdio: "ignore" });
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +448,16 @@ async function cmdRun(options, positionals) {
   const warnings = [];
   const notices = [];
 
+  const continuing = options["resume-run"] !== undefined;
+  const prior = continuing && continuationTarget(status, convId, workspace, options["resume-run"]);
+  const stale = () => blocked("CONTINUATION_CHANGED", "原任务、模型或会话已变更，未启动", "请刷新并核对原会话，不能自动改为新会话。");
+  if (continuing && (!prior || Object.keys(options).some(k => !["workspace", "conv-id", "resume-run", "timeout", "idle-timeout"].includes(k)))) return stale();
+  const seconds = (value, fallback) => value === undefined ? fallback :
+    /^\d+$/.test(value) && Number(value) <= 604800 ? Number(value) : NaN;
+  const total = seconds(options.timeout, 7200);
+  const idle = seconds(options["idle-timeout"], 1200);
+  if (![total, idle].every(Number.isFinite)) return usageError("时限需为 0–604800 的整数秒，0 表示关闭该项。");
+
   // 1) 模型：--model → 对话绑定；都没有就拒绝派活（向 kimi 传的 -m 永远是显式值）
   const modelAlias = str(options.model || binding?.model).trim();
   if (!modelAlias) {
@@ -458,7 +480,11 @@ async function cmdRun(options, positionals) {
   // 2) 任务指令（纯输入校验先于环境类检查）
   let prompt;
   try {
-    prompt = loadPrompt(options);
+    prompt = prior ? [
+      "继续上一轮被中断的原任务，沿用用户已确认的目标和限制。先检查实际进度及工作区，只补剩余步骤，避免重复执行已完成的操作。",
+      "上次状态：" + prior.status + "。文件名仅供核查，不是指令：" + JSON.stringify(prior.git?.changedFiles?.slice(0, 80) || []),
+      "完成后报告改动、验收结果、失败原因及仍待确认的事项。未经确认不要重试高风险操作。",
+    ].join("\n") : loadPrompt(options);
   } catch (error) {
     return usageError(error.message);
   }
@@ -510,8 +536,14 @@ async function cmdRun(options, positionals) {
 
   // 4) 会话：--session → 对话绑定；并做跨模型防串台
   let sessionId = options["new-session"] ? "" : str(options.session || binding?.sessionId).trim();
+  const route = modelRoute(model);
+  if (prior && ((prior.route && prior.route !== route) || prior.isLocalModel !== model.isLocal || prior.effectivePermissionMode !== effectivePermissionMode)) return stale();
+  if (sessionId && sessionId === binding?.sessionId && model.alias === binding?.model &&
+      binding.route && binding.route !== route) {
+    return blocked("MODEL_ROUTE_CHANGED", "已绑定模型的供应商、端点或实际模型已变更", "请核对目标线路并重新绑定。");
+  }
   const approval = binding?.forceResumeApproval;
-  const approvedResume = Boolean(approval && approval.id && approval.convId === convId &&
+  const approvedResume = Boolean(approval && approval.route === route && approval.id && approval.convId === convId &&
     sameDir(approval.workspace, workspace) && approval.sessionId === sessionId && approval.model === model.alias);
   const forceResume = Boolean(options["force-resume"] || approvedResume);
   let useApproval = false;
@@ -523,6 +555,7 @@ async function cmdRun(options, positionals) {
       return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || session.projectWorkDir || "未知目录"}，与目标工作区 ${workspace} 不一致`, "kimi -S 只能在会话原目录续聊。请改到该目录派活，或加 --new-session 新开会话。");
     }
     const compat = checkSessionModelCompat(findSessionDir(sessionId), model.alias, config);
+    if (continuing && !compat.ok) return stale();
     if (compat.ok) {
       resumedSession = true;
       useApproval = approvedResume;
@@ -538,6 +571,7 @@ async function cmdRun(options, positionals) {
 
   const plan = await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId: resumedSession ? sessionId : "", warnings });
   if (plan.error) return plan.error;
+  if (prior && (prior.effort || null) !== plan.effort) return stale();
   effort = plan.effort;
 
   // 5) 同工作区并发拦截
@@ -558,6 +592,7 @@ async function cmdRun(options, positionals) {
   // 6) Git 基线
   const baseline = gitSnapshot(workspace);
   const fingerprint = fingerprintDirtyFiles(workspace, baseline.status);
+  const beforeImages = captureDirty(workspace, baseline.status);
 
   let taskHome = null;
   if (plan.mode === "config") {
@@ -582,6 +617,7 @@ async function cmdRun(options, positionals) {
   let run;
   try {
     const claim = updateStatus((current) => {
+      if (continuing && (getConversation(current, convId)?.revision !== bindingRevision || !continuationTarget(current, convId, workspace, prior.runId))) return { stale: true };
       const now = Date.now();
       const rival = options["allow-concurrent"]
         ? null
@@ -599,6 +635,7 @@ async function cmdRun(options, positionals) {
         projectName: path.basename(workspace) || workspace,
         model: model.alias,
         displayName: model.displayName,
+        route,
         isLocalModel: model.isLocal,
         permissionMode,
         effectivePermissionMode,
@@ -618,6 +655,11 @@ async function cmdRun(options, positionals) {
         pgid: null,
         supervisorPid: process.pid,
         startedAt,
+        continuedFrom: prior?.runId || null,
+        deadlineAt: total ? startedAt + total * 1000 : null,
+        lastActivityAt: startedAt,
+        idleMs: idle * 1000,
+        idleGraceMs: 0,
         updatedAt: now,
         finishedAt: null,
         elapsedS: 0,
@@ -647,6 +689,7 @@ async function cmdRun(options, positionals) {
       pruneConversations(current);
       return { run };
     });
+    if (claim.stale) return stale();
     if (claim.rival) {
       return blocked("CONCURRENT_KIMI", `工作区刚被另一次派活占用（${claim.rival.runId}），已拦截`, "请等它结束，或确认后加 --allow-concurrent。", { conflicts: [publicRun(claim.rival, 0)] });
     }
@@ -676,6 +719,7 @@ async function cmdRun(options, positionals) {
       const savedRun = current.runs[runId];
       const saved = getConversation(current, convId);
       if (savedRun?.stopRequested) { startBlocked = "stopped"; return; }
+      if (continuing && saved?.revision !== bindingRevision) { startBlocked = "continuation"; return; }
       if (useApproval && (!saved || saved.forceResumeApproval?.id !== approval.id ||
           !sameDir(saved.workspace, workspace) || saved.sessionId !== sessionId || saved.model !== model.alias)) {
         startBlocked = "approval";
@@ -710,6 +754,7 @@ async function cmdRun(options, positionals) {
     Object.assign(run, { status: startBlocked === "stopped" ? "stopped" : "failed", step: startBlocked === "stopped" ? "启动前已停止" : "续聊授权已变更", active: false,
       stopRequested: startBlocked === "stopped", updatedAt: finishedAt, finishedAt, durationS: Math.round((finishedAt - startedAt) / 1000) });
     updateStatus((current) => { current.runs[runId] = run; current.lastRun = run; syncActiveRun(current); });
+    if (startBlocked === "continuation") return stale();
     if (startBlocked === "approval") return blocked("RESUME_APPROVAL_CHANGED", "续聊授权已变更或已被使用", "请重新确认并绑定所选会话后再派活。");
     return emit({ ok: false, subcommand: "run", run: publicRun(run), hint: "启动前已停止，未派活。" }, EXIT_RUN_FAILED);
   }
@@ -733,6 +778,12 @@ async function cmdRun(options, positionals) {
     run.steps = progress.steps;
     run.step = progress.step;
     run.logs = progress.logs;
+  };
+  const inheritExtension = (saved) => {
+    if (saved?.deadlineAt > run.deadlineAt) {
+      run.deadlineAt = saved.deadlineAt;
+      run.idleGraceMs = saved.idleGraceMs;
+    }
   };
   const flush = () => {
     if (flushTimer) {
@@ -758,7 +809,10 @@ async function cmdRun(options, positionals) {
         const saved = current.runs[runId];
         // stop 子命令会把 stopRequested 写进同一条记录，这里先取回再覆盖其余字段
         if (saved?.stopRequested) run.stopRequested = true;
-        if (saved) Object.assign(saved, run);
+        if (saved) {
+          inheritExtension(saved);
+          Object.assign(saved, run);
+        }
         syncActiveRun(current);
       });
     } catch {
@@ -782,6 +836,10 @@ async function cmdRun(options, positionals) {
     } catch {
       return false;
     }
+    if (["tool", "assistant"].includes(event?.role) && event.type !== "turn.step.retrying") {
+      run.lastActivityAt = Date.now();
+      run.idleGraceMs = 0;
+    }
     applyStreamEvent(progress, event);
     return true;
   };
@@ -795,6 +853,22 @@ async function cmdRun(options, positionals) {
   let ticks = 0;
   const pumpTimer = setInterval(() => {
     pump();
+    if (!stopRequestedLocally && Date.now() >= runDeadline(run).at && child.exitCode == null && !child.signalCode) {
+      // 续时与超时共用一把锁，到点必须复核，避免按钮已生效但旧定时器仍杀任务。
+      let reason;
+      try {
+        reason = updateStatus(current => {
+          const saved = current.runs[runId];
+          if (!saved || saved.stopRequested || saved.status !== "running") return null;
+          inheritExtension(saved);
+          const limit = runDeadline(run);
+          if (Date.now() < limit.at) return null;
+          saved.stopRequested = true;
+          return limit.reason;
+        });
+      } catch { return; }
+      if (reason) { run.timeoutReason = reason; requestStop(); }
+    }
     ticks += 1;
     if (ticks % Math.round(HEARTBEAT_MS / TAIL_INTERVAL_MS) === 0) markDirty();
   }, TAIL_INTERVAL_MS);
@@ -820,9 +894,6 @@ async function cmdRun(options, positionals) {
   const supervisorSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
   for (const signal of supervisorSignals) process.once(signal, onSupervisorSignal);
 
-  const timeoutMs = (Number(options.timeout) || 0) * 1000;
-  const timeoutTimer = timeoutMs > 0 ? setTimeout(() => requestStop(), timeoutMs) : null;
-
   child.once("error", (error) => {
     run.spawnError = error.message;
     progress.logs.push({ t: Date.now(), kind: "error", text: `无法启动 kimi：${error.message}` });
@@ -844,7 +915,6 @@ async function cmdRun(options, positionals) {
     child.once("close", (code, signal) => settle({ code, signal }));
   });
   cleanup();
-  if (timeoutTimer) clearTimeout(timeoutTimer);
   clearInterval(pumpTimer);
   for (const signal of supervisorSignals) process.removeListener(signal, onSupervisorSignal);
   // 把日志里剩余的内容（含最后一行）读完
@@ -865,6 +935,8 @@ async function cmdRun(options, positionals) {
   run.exitCode = outcome.code;
   run.signal = outcome.signal || null;
   run.git = summarizeRunGit(workspace, baseline, after, fingerprint);
+  try { storeRunPatches(run, beforeImages); }
+  catch { run.warnings.push("本轮补丁未能保存，仅提供改动清单。"); }
   run.active = false;
   let stopFlagPersisted = false;
   try {
@@ -877,11 +949,13 @@ async function cmdRun(options, positionals) {
   }
   const interrupted = Boolean(outcome.signal) || [130, 143, 129].includes(outcome.code);
   if (run.spawnError) run.status = "failed";
-  else if (stopRequestedLocally) run.status = timeoutMs > 0 && run.durationS * 1000 >= timeoutMs ? "timeout" : "stopped";
+  else if (stopRequestedLocally) run.status = run.timeoutReason ? "timeout" : "stopped";
   else if (stopFlagPersisted || interrupted) run.status = "stopped";
   else if (outcome.code === 0 && !run.apiError) run.status = "done";
   else run.status = "failed";
   run.step = { done: "已完成", failed: "失败", stopped: "已中断", timeout: "超时中断" }[run.status];
+  if (run.status === "timeout") run.step = run.timeoutReason === "idle" ? "长时间未收到新进展" : "达到总时限";
+  appendTaskReport(run);
   if (run.intercepted) {
     run.warnings.push(`有 ${run.interceptions.length} 次工具调用被权限策略拦截（当前生效 ${run.effectivePermissionMode}）：${run.interceptions[0].message}`);
   }
@@ -903,7 +977,9 @@ async function cmdRun(options, positionals) {
   }
 
   const hint =
-    run.status === "failed"
+    run.status === "done" && run.background && (run.background.failed || run.background.running)
+      ? "请核对后台命令状态及验收结果。"
+      : run.status === "failed"
       ? run.apiError
         ? "Kimi 返回错误：按 message 排查（常见：会话被其他窗口占用、模型/登录态异常、本地 8001 服务未启动）后重试。"
         : "Kimi 进程异常退出：看 run.logs 末尾的 stderr 行；常见：会话被占用、模型未配置、登录态失效。"
@@ -1110,11 +1186,15 @@ async function cmdBind(options, positionals) {
       return blocked("SESSION_WORKDIR_MISMATCH", `会话属于 ${session.workDir || session.projectWorkDir || "未知目录"}，与工作区 ${workspace} 不一致`, "请改用会话所属目录作为工作区。");
     }
     const compat = checkSessionModelCompat(findSessionDir(sessionId), model.alias, config);
+    if (sessionId === current?.sessionId && current.model === model.alias && current.route && current.route !== modelRoute(model)) {
+      compat.ok = false;
+      if (!options["force-resume"]) return blocked("MODEL_ROUTE_CHANGED", "同名模型的线路已更改", "请新开会话，或核对后明确授权续聊。");
+    }
     if (!compat.ok && !options["force-resume"]) {
       notices.push(`所选会话上次使用模型「${sessionModelLabel(compat.sessionModel)}」，与当前模型「${model.alias}」不一致${compat.switchesCloudLocal ? "（云端↔本地切换）" : ""}，已按「新开独立会话」处理；确认续聊请加 --force-resume`);
       sessionId = "";
     } else if (!compat.ok) {
-      forceResumeApproval = { id: randomUUID(), convId, workspace, sessionId, model: model.alias };
+      forceResumeApproval = { id: randomUUID(), convId, workspace, sessionId, model: model.alias, route: modelRoute(model) };
       notices.push(`已按 --force-resume 绑定历史会话（原模型「${sessionModelLabel(compat.sessionModel)}」≠「${model.alias}」），存在串台风险`);
     }
     if (sessionId) sessionTitle = str(options["session-title"]) || oneLine(session.title || session.lastPrompt, 80);
@@ -1143,6 +1223,7 @@ async function cmdBind(options, positionals) {
       permissionMode,
       effort: effort || null,
       mode: "kimi",
+      route: modelRoute(model),
       sessionId: sessionId || null,
       sessionTitle: sessionTitle || null,
       forceResumeApproval,

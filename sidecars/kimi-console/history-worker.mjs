@@ -5,6 +5,7 @@ import { parentPort } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
+import { readDiff } from './diff.mjs';
 import { readActivity } from './activity.mjs';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
 
@@ -131,8 +132,12 @@ function handoff(p) {
   try { session = currentSession(requested); } catch (error) { if (!boundRecovery) throw error; session = null; }
   if (!boundRecovery) validateSessionDirectory(session);
   if (session && !lib.sameDir(session.workDir || session.projectWorkDir, dir)) throw new Error('会话与工作区不一致');
-  const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config());
+  const matches = r => r.convId === id && lib.sameDir(r.workspace, dir);
+  if (lib.activeRuns(state).some(matches)) throw new Error('任务仍在执行，请先停止或等待它结束再交接。');
+  const run = session && lib.latestFinishedRun(state, r => matches(r) && r.sessionId === session.id);
+  const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config(), run);
   lib.updateStatus((s) => {
+    if (lib.activeRuns(s).some(matches)) throw new Error('任务已启动，请先停止或等待结束再交接。');
     const now = lib.getConversation(s, id);
     const unchanged = binding?.revision && now?.revision ? binding.revision === now.revision : JSON.stringify(binding) === JSON.stringify(now);
     if (!unchanged) { const error = new Error('交接期间绑定已变更，请刷新后重新交接'); error.status = 409; throw error; }
@@ -141,7 +146,7 @@ function handoff(p) {
   return { ok: true, packet, message: packet.text };
 }
 
-const handlers = { list, preview, bind, handoff };
+const handlers = { list, preview, bind, handoff, diff: readDiff };
 parentPort.on('message', ({ id, type, params }) => {
   try {
     if (!Object.hasOwn(handlers, type)) throw new Error('未知的历史会话操作');

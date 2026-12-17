@@ -183,6 +183,15 @@
           <progress id="runProgress" class="run-progress" max="100" hidden></progress>
           <div id="run" class="status-line">暂无任务</div>
           <div id="runStats" class="run-stats"></div>
+          <div id="contextMeter" class="context-meter" hidden>
+            <span id="usageLabel" class="hint"></span>
+            <progress id="usageProgress" max="100" aria-label="上次请求上下文占用估算"></progress>
+          </div>
+          <div class="run-actions">
+            <span class="hint" id="timeRemaining" hidden></span>
+            <button id="extendRun" class="btn btn-quiet" type="button" hidden>延长 15 分钟</button>
+            <button id="continueRun" class="btn btn-primary" type="button" hidden>继续上次任务</button>
+          </div>
           <details id="runChanges" class="run-changes" hidden>
             <summary id="runChangesCount"></summary>
             <ul id="runChangeFiles"></ul>
@@ -244,6 +253,10 @@
     <section id="panel-diff" class="panel" role="tabpanel" aria-labelledby="tab-diff" hidden>
 
       <section class="card" aria-label="改动 Diff">
+        <div id="diffScopes" class="segment segment-compact" role="radiogroup" aria-label="改动范围" hidden>
+          <label><input type="radio" name="diffScope" value="task" checked>本次任务</label>
+          <label><input type="radio" name="diffScope" value="all">全部未提交</label>
+        </div>
         <div class="diff-bar">
           <div class="diff-stat">
             <span id="diffBranch" class="tag" hidden></span>

@@ -36,6 +36,7 @@ before(async () => {
     const dir = path.join(s.sessionDir, 'agents/main'); fs.mkdirSync(dir, { recursive: true });
     if (s.noWire) continue;
     const events = [
+      { type: 'profile.bind', modelAlias: model },
       { type: 'turn.prompt', turnId: 1, time: 1, origin: { kind: 'user' }, input: [{ type: 'text', text: s.wirePrompt || '用户第一段\n\n用户第二段' }] },
       { type: 'context.append_loop_event', time: 2, event: { turnId: 1, type: 'content.part', part: { type: 'text', text: '助手第一段\n\n助手第二段' } } },
       { type: 'context.append_loop_event', time: 3, event: { turnId: 1, type: 'content.part', part: { type: 'text', text: '助手第三段' } } },
@@ -783,6 +784,9 @@ test('控制台标签页键盘导航、文件级 Diff 与环境健康浮层', as
   assert.equal(await page.locator('#diffCount').textContent(), '6');
   assert.equal(await page.locator('#diffBranch').textContent(), 'main');
   assert.equal(await page.locator('#diff').isHidden(), true, '有文件级数据时隐藏文本兜底');
+  await page.click('#diffToggleAll');
+  await page.waitForFunction(() => [...document.querySelectorAll('#diffFiles pre')].every(p => !p.textContent.includes('正在读取')));
+  await page.click('#diffToggleAll');
   const files = await page.evaluate(() => [...document.querySelectorAll('#diffFiles details.diff-file')].map((d) => ({
     status: d.querySelector('.diff-status').textContent,
     tone: d.querySelector('.diff-status').dataset.status,
@@ -1644,7 +1648,7 @@ test('任务页右侧派活、左侧回复，窄屏展开不溢出，实时更�
   assert.equal(await page.inputValue('#activityRound'), '0');
   await page.selectOption('#activityRound', '');
   await page.getByText('最终回复').waitFor();
-  assert.match(await page.innerText('#conversation'), /本轮改动 1 个文件/);
+  assert.match(await page.innerText('#runChangesCount'), /本轮改动 1 个文件/);
   assert.equal(await page.locator('#taskLogs').getAttribute('open'), null);
   await page.click('#taskLogs summary');
   await page.locator('[name="logScope"][value="error"]').click();
@@ -1749,4 +1753,131 @@ test('后台任务不抢标签页或输入焦点，状态卡区分本轮改动�
   sessionId = 'other';
   await page.waitForFunction(() => !document.getElementById('run').textContent.startsWith('运行中'));
   assert.equal(await changes.isHidden(), true, '不能把上个会话的改动放进新会话');
+});
+
+test('跨轮后台命令从启动到失败，退出码、手动停止、超时均不伪报完成', async () => {
+  const { readActivity } = await import('../sidecars/kimi-console/activity.mjs');
+  const { appendTaskReport } = await import('../skills/kimi/scripts/kimi-lib.mjs');
+  const dir = path.join(home, 'sessions', 'fixtures', 'bg-state');
+  fs.mkdirSync(path.join(dir, 'agents/main'), { recursive: true });
+  const file = path.join(dir, 'agents/main/wire.jsonl');
+  const add = e => fs.appendFileSync(file, JSON.stringify(e) + '\n');
+  add({ type:'turn.prompt', turnId:0, time:1, origin:{kind:'user'},input:'review' });
+  const infos = ['failed','killed','timed_out','completed'].map((status,i) => {
+    const info={ taskId:'id'+i, kind:'process', detached:true, parentToolCallId:'call'+i, startedAt:2 };
+    add({ type:'context.append_loop_event',time:2,event:{type:'tool.call',turnId:0,name:'Bash',toolCallId:info.parentToolCallId,args:{command:'npm test',run_in_background:true}} });
+    add({ type:'task.started',time:2,info });
+    add({ type:'context.append_loop_event',time:3,event:{type:'tool.result',toolCallId:info.parentToolCallId,result:{isError:false,output:'private'}} });
+    return {...info,status,endedAt:8,exitCode:i===0?7:0};
+  });
+  add({type:'usage.record',time:4,model,usageScope:'turn',usage:{inputOther:420,output:44,inputCacheRead:144,inputCacheCreation:90}});
+  add({type:'usage.record',time:5,model,usageScope:'other',usage:{inputOther:5,output:5}});
+  const view = () => readActivity(dir, '0', []);
+  const initial=view();
+  assert.deepEqual(initial.events.slice(1).map(e=>e.status),Array(4).fill('running'));
+  assert.equal(initial.usage.tokens,698);
+  add({type:'turn.prompt',turnId:1,time:6,origin:{kind:'task'},input:'notice'});
+  for (const info of infos.reverse()) add({type:'task.terminated',time:8,info});
+  const ended=view();
+  assert.notEqual(ended.version, initial.version);
+  assert.deepEqual(ended.events.slice(1).map(e=>e.status),['error','stopped','timeout','done']);
+  assert.equal(ended.events[1].exitCode,7);
+  assert.equal(ended.events[1].durationMs,6);
+  assert.ok(!JSON.stringify(ended).includes('private'));
+  const prev=process.env.KIMI_CODE_HOME;
+  try {
+    process.env.KIMI_CODE_HOME=home;
+    const report=appendTaskReport({ sessionId:'bg-state',startedAt:1,finishedAt:9,status:'done' });
+    assert.deepEqual(report.background,{failed:3,running:0,done:1});
+    assert.match(report.step,/待核查/);
+    assert.match(report.warnings[0],/3 项/);
+  } finally { if(prev===undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME=prev; }
+});
+
+test('交接保留最初目标、追加要求、末尾结论和失败验证，后台通知不占用人类轮次', async () => {
+  const { buildHandoff } = await import('../sidecars/kimi-console/handoff.mjs');
+  const root=path.join(temp,'handoff-long'),agent=path.join(root,'agents/main');
+  fs.mkdirSync(agent,{recursive:true});
+  const events=[
+    {type:'turn.prompt',time:1,turnId:0,origin:{kind:'user'},input:'最初目标'},
+    {type:'prompt.steered',time:2,content:'追加要求不得推送'},
+    {type:'context.append_loop_event',event:{type:'tool.call',name:'Bash',turnId:0,toolCallId:'check',args:{command:'npm test'}}},
+    {type:'context.append_loop_event',event:{type:'tool.result',toolCallId:'check',result:{isError:true,output:'不要公开测试正文'}}},
+    {type:'context.append_loop_event',event:{type:'content.part',turnId:0,part:{type:'text',text:'过程'.repeat(1500)+'最终失败结论'}}},
+  ];
+  for(let i=1;i<=6;i++){
+    events.push({type:'turn.prompt',turnId:i,origin:{kind:'task'},input:'任务通知'},
+      {type:'context.append_loop_event',event:{type:'content.part',turnId:i,part:{type:'text',text:'通知回复'}}});
+  }
+  fs.writeFileSync(path.join(agent,'wire.jsonl'),events.map(JSON.stringify).join('\n'));
+  const packet=buildHandoff({id:'handoff-long',sessionDir:root},null,root,{models:[]},
+    {status:'timeout',git:{isRepo:true,changedFiles:['test.js']},timeoutReason:'idle'});
+  for (const term of ['最初目标','追加要求不得推送','最终失败结论','npm test · 未通过','test.js','待办']) assert.ok(packet.text.includes(term),term);
+  assert.ok(!packet.text.includes('不要公开测试正文'));
+  assert.equal(packet.summary.turns.length,1);
+});
+
+test('延时拒绝重复点击和跨对话请求，续跑拒绝已被替换的任务', async () => {
+  const dir=fs.mkdtempSync(path.join(temp,'actions-'));
+  const now=Date.now(), convId='conv-check-timer', runId='run-check-timer';
+  const item=liveRun(runId,convId,{workspace:dir,sessionId:'current',permissionMode:'auto',model,
+    supervisorPid:process.pid,deadlineAt:now+120000,idleMs:60000,lastActivityAt:now});
+  writeState(s=>{
+    s.conversations[convId]={workspace:dir,sessionId:'current',permissionMode:'auto',model};
+    s.runs={[runId]:item};s.activeRun=item;s.lastRun=null;
+  });
+  const payload={workspace:dir,convId,runId,deadlineAt:item.deadlineAt};
+  assert.equal((await api('/api/extend',{...payload,convId:'conv-other'})).status,400);
+  const requests=await Promise.all([api('/api/extend',payload),api('/api/extend',payload)]);
+  assert.deepEqual(requests.map(r=>r.status).sort(),[200,400]);
+  assert.equal((await api('/api/continue',payload)).status,400);
+  writeState(s=>{s.runs[runId].status='timeout';s.runs[runId].finishedAt=Date.now();s.activeRun=null;s.lastRun=s.runs[runId];});
+  assert.match((await api('/api/continue',payload)).data.message,/继续任务 run-check-timer/);
+  assert.equal((await api('/api/continue',{...payload,runId:'run-other'})).status,400);
+  writeState(s=>{s.conversations[convId].sessionId='other';});
+  assert.equal((await api('/api/continue',payload)).status,400);
+});
+
+test('本次任务和全工作区按需预览；原有修改、任务内提交、任务后修改与目录越界', async () => {
+  const lib = await import('../skills/kimi/scripts/kimi-lib.mjs');
+  const { captureDirty, storeRunPatches } = await import('../skills/kimi/scripts/run-patches.mjs');
+  const dir = makeRepo(path.join(temp,'review-diff'));
+  const file = path.join(dir,'tracked.txt');
+  const committed = path.join(dir,'receipt.txt');
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c','user.name=fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false',...args], {cwd:dir,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+  };
+  const before = lib.gitSnapshot(dir);
+  const images = captureDirty(dir,before.status);
+  const fp = lib.fingerprintDirtyFiles(dir,before.status);
+  fs.appendFileSync(file, '本轮新增\n');
+  fs.writeFileSync(committed, '本轮已提交\n');
+  git('add','receipt.txt');
+  git('commit','-qm','receipt','--','receipt.txt');
+  const runId='run-diff-check',convId='conv-review-diff';
+  const run={runId,convId,workspace:dir,status:'done',sessionId:'current',finishedAt:Date.now(),
+    git: lib.summarizeRunGit(dir,before,lib.gitSnapshot(dir),fp)};
+  const saved=process.env.KIMI_COLLABORATOR_STATE_HOME;
+  try {
+    process.env.KIMI_COLLABORATOR_STATE_HOME=state;
+    fs.mkdirSync(lib.paths().logsDir,{recursive:true});
+    storeRunPatches(run,images);
+  } finally { if(saved==null) delete process.env.KIMI_COLLABORATOR_STATE_HOME; else process.env.KIMI_COLLABORATOR_STATE_HOME=saved; }
+  writeState(s=>{s.runs={[runId]:run};s.lastRun=run;s.activeRun=null;s.conversations[convId]={workspace:dir,sessionId:run.sessionId};});
+  const diff = extra => api('/api/diff?' + new URLSearchParams({workspace:dir,convId,runId,lazy:'1',...extra}));
+  const task=await diff({});
+  assert.deepEqual(task.data.files.map(x=>x.path).sort(),['receipt.txt','tracked.txt']);
+  assert.ok(task.data.files.every(f=>f.lazy&&!f.patch));
+  const delta=(await diff({file:'tracked.txt'})).data.files[0];
+  assert.match(delta.patch,/\+本轮新增/);
+  assert.doesNotMatch(delta.patch,/\+第二行改成新内容/);
+  assert.match((await diff({runId:'',file:'tracked.txt'})).data.files[0].patch,/\+第二行改成新内容/);
+  assert.match((await diff({file:'receipt.txt'})).data.files[0].patch,/\+本轮已提交/);
+  fs.writeFileSync(committed,'后来的编辑\n');
+  const later=(await diff({file:'receipt.txt'})).data.files[0];
+  assert.match(later.note,/任务结束后/);
+  assert.equal(later.patch,undefined);
+  for (const invalid of [{file:'untracked.txt'}, {file:'../outside'}, {convId:'other'}, {runId:'other'}])
+    assert.equal((await diff(invalid)).status,400);
 });

@@ -2,6 +2,7 @@
 /** PreInvocation：只播报最近完成且未播报的任务，不阻断对话。 */
 
 import fs from "node:fs";
+import { taskNotice } from "./task-events.mjs";
 import os from "node:os";
 import path from "node:path";
 
@@ -83,6 +84,9 @@ function formatBanner(run) {
   const label = { failed: "执行失败", stopped: "已被中断", timeout: "超时中断" }[run.status] || "已结束";
   const exitCode = Number.isFinite(run.exitCode) ? `（退出码 ${run.exitCode}）` : "";
   const preview = run.status === "done" ? oneLine(run.finalMessage || "", 100) : run.status === "failed" ? oneLine(run.apiError?.message || run.cliErrorLine || "", 100) : "";
+  const notice = taskNotice(run.background);
+  if (notice) parts.push(notice);
+  if (run.status === "done" && notice) return "> **Kimi 执行结束，待复核** · " + parts.join(" · ");
   if (run.status === "done") return `> **Kimi 执行完成** · ${parts.join(" · ")}${preview ? ` · 回复：${preview}` : ""}`;
   return `> **Kimi ${label}**${exitCode} · ${parts.join(" · ")}${preview ? ` · ${preview}` : ""}`;
 }

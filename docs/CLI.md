@@ -36,6 +36,21 @@ node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<对话ID>" --clear
 
 脚本向 stdout 输出一个 JSON，退出码含义：`0` 成功，`1` Kimi 运行失败或被中断，`2` 参数错误，`3` 派活前被拦截，`4` 内部错误。`run` 也支持 `--effort`、`--session`、`--force-resume`、`--new-session`、`--timeout` 和 `--prompt-file`。另有 `--allow-concurrent` 跳过并发拦截（不建议）和 `--allow-auto` 仅本次降级为 `auto`。
 
+### 限时与续跑
+
+`--timeout` 控制总时限，默认 7200 秒。`--idle-timeout` 控制无进展时限，默认 1200 秒。分别传 0 可关闭对应时限。两项均接受不超过 604800 的非负整数秒。宿主取消等待、监督进程退出后，独立运行的 Kimi 不再受这两个计时器控制，仍可查询和停止。
+
+可以给长时间不输出的构建单独放宽无进展时限，或对已中断任务使用原对话 ID 和状态查询返回的任务 ID。
+
+```sh
+node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "conv-<对话ID>" \
+  --idle-timeout 3600 --prompt "执行已确认的构建和测试"
+node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "conv-<对话ID>" \
+  --resume-run "run-<任务ID>"
+```
+
+续跑与 `--prompt`、`--model`、`--force-resume` 等覆盖选项互斥。原任务已被替换、会话或线路有变化、权限拦截时，不会重新派活。续跑会生成新的任务 ID。后台命令有异常时检查 `run.background` 和 `run.warnings`，CLI 正常返回仅代表主进程正常结束。
+
 ## 独立调试与测试
 
 侧车默认只在 Antigravity 宿主内启动。本机调试要显式打开只监听回环地址的服务：

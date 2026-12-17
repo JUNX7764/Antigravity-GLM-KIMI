@@ -105,7 +105,7 @@ function effectiveWorkspace(p) {
 }
 function reconciledStatus() {
   let state = lib.readStatus();
-  if (lib.selectOrphanCandidates(state, { maxAgeMs: 0 }).length) {
+  if (lib.selectOrphanCandidates(state).length) {
     lib.reconcileRuns();
     reapTaskHomes();
     state = lib.readStatus();
@@ -126,7 +126,9 @@ function status(p) {
   const elapsedSeconds = activeRun ? Math.max(0, Math.floor((Date.now() - (activeRun.startedAt || Date.now())) / 1000)) : (run?.durationS || 0);
   let cfg = null;
   try { cfg = config(); } catch { cfg = null; }
-  return { ok: true, workspace: dir, hostWorkspace, workspaceExists: directoryExists(dir), binding, defaults: lib.getWorkspaceDefault(state, dir, cfg), activeRun, lastRun, elapsedSeconds, cliCapabilities: capabilities(state), health: healthCache };
+  return { ok: true, workspace: dir, hostWorkspace, workspaceExists: directoryExists(dir), binding, defaults: lib.getWorkspaceDefault(state, dir, cfg), activeRun, lastRun, elapsedSeconds,
+    mayContinue: !activeRun && !!lastRun && !!lib.continuationTarget(state, wanted, dir, lastRun.runId),
+    cliCapabilities: capabilities(state), health: healthCache };
 }
 async function health() {
   let c, configError = '';
@@ -137,6 +139,18 @@ async function health() {
   try { const response = await fetch('http://127.0.0.1:8001/v1/models', { signal: AbortSignal.timeout(2000) }); local = response.ok; } catch {}
   healthCache = { checkedAt: Date.now(), cli, config: !!c && cli, configError, login: 'unknown', loginNote: 'CLI 未提供只读登录态检查；配置有效不代表登录成功。', local };
   return { ok: true, ...healthCache };
+}
+function extend(p) {
+  const id = convId(p);
+  const deadlineAt = lib.updateStatus(state => lib.extendDeadline(state, id, workspace(p), p.runId, p.deadlineAt));
+  return { ok: true, deadlineAt };
+}
+function resume(p) {
+  const id = convId(p), dir = workspace(p);
+  const run = lib.continuationTarget(lib.readStatus(), id, dir, p.runId);
+  if (!run || !/^run-[\w-]+$/.test(run.runId)) throw new Error('该任务已变更或无法安全续跑，请刷新状态');
+  // Let the host pass through its normal review / command permissions, like binding.
+  return { ok: true, message: '请继续上次 Kimi 任务 [继续任务 ' + run.runId + ']。沿用本对话原绑定，仅补剩余工作，完成后复核。' };
 }
 function bind(p) { return history('bind', p); }
 function handoff(p) { return history('handoff', p); }
@@ -154,116 +168,10 @@ function stop(p) {
   return runCommand(['stop', '--run-id', target.runId]);
 }
 // ---------------------------------------------------------------------------
-// 改动详情：/api/diff 在原有快照字段之上补充文件级增删行与 unified diff 预览
-// ---------------------------------------------------------------------------
-
-/** 所有文件补丁的总预算，超过就标记 truncated 并停止继续附加，避免大改动把面板拖卡。 */
-const DIFF_PATCH_BUDGET = 128 * 1024;
-/** 单个未跟踪文件最多读这么多字节做 + 行预览。 */
-const UNTRACKED_READ_BUDGET = 32 * 1024;
-/** 最多为多少个文件单独取补丁；超出的文件仍然统计行数，只是不带正文。 */
-const DIFF_MAX_PATCH_FILES = 80;
-
-/** -z 使用真实文件名。重命名记录的第三列为空，后面依次是旧路径、新路径。 */
-function numstatMap(dir, base) {
-  const map = new Map();
-  const text = lib.gitCapture(dir, ['diff', '--relative', '--numstat', '-z', ...base, '--', '.']);
-  const fields = (text || '').split('\0');
-  for (let i = 0; i < fields.length; i++) {
-    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(fields[i]);
-    if (!match) continue;
-    const [, added, deleted, raw] = match;
-    if (!raw) i += 2;
-    const name = raw || fields[i];
-    if (name) map.set(name, { added: Number(added) || 0, deleted: Number(deleted) || 0, binary: added === '-' || deleted === '-' });
-  }
-  return map;
-}
-
-/** 未跟踪文件没有 diff 可取：直接读内容生成 + 行预览；二进制（带 NUL 字节）跳过正文。 */
-function untrackedPreview(dir, filePath) {
-  let handle;
-  try {
-    const full = path.join(dir, filePath);
-    const stat = fs.lstatSync(full);
-    if (!stat.isFile()) return { binary: false, added: 0, deleted: 0, patch: '' };
-    handle = fs.openSync(full, 'r');
-    const length = Math.min(stat.size, UNTRACKED_READ_BUDGET);
-    const buffer = Buffer.allocUnsafe(length);
-    const read = length > 0 ? fs.readSync(handle, buffer, 0, length, 0) : 0;
-    const head = buffer.subarray(0, read);
-    if (head.includes(0)) return { binary: true, added: 0, deleted: 0, patch: '' };
-    const lines = head.toString('utf8').split('\n');
-    if (lines.at(-1) === '') lines.pop();
-    const clipped = stat.size > UNTRACKED_READ_BUDGET;
-    const patch = [
-      '--- /dev/null',
-      `+++ b/${filePath}`,
-      `@@ -0,0 +1,${lines.length} @@`,
-      ...lines.map((line) => `+${line}`),
-      ...(clipped ? ['… 文件过大，仅预览前 32KB'] : []),
-    ].join('\n');
-    return { binary: false, added: lines.length, deleted: 0, patch, clipped };
-  } catch {
-    return { binary: false, added: 0, deleted: 0, patch: '' };
-  } finally {
-    if (handle !== undefined) { try { fs.closeSync(handle); } catch {} }
-  }
-}
-
-/** `git status --short` 的两列状态压成单个字母：优先展示索引列（新增/删除/重命名），否则用工作区列。 */
-function statusLetter(code) {
-  const x = code[0] || ' ';
-  const y = code[1] || ' ';
-  if (x !== ' ' && x !== '?') return x.toUpperCase();
-  if (y !== ' ') return y.toUpperCase();
-  return '?';
-}
-
+// Only a workspace and a task identifier cross the worker boundary, never caller-supplied git arguments.
 function diff(p) {
-  const dir = workspace({ workspace: effectiveWorkspace(p) });
-  const snapshot = lib.gitSnapshot(dir);
-  const empty = { ok: true, ...snapshot, summary: { files: 0, added: 0, deleted: 0 }, files: [], truncated: false };
-  if (!snapshot.isRepo) return empty;
-  const base = snapshot.head ? ['HEAD'] : ['--cached'];
-  const stats = numstatMap(dir, base);
-  const files = [];
-  let remaining = DIFF_PATCH_BUDGET;
-  let truncated = false;
-  let patched = 0;
-  for (const entry of lib.parseGitStatus(snapshot.status)) {
-    const code = String(entry.code || '');
-    if (code === '!!') continue;
-    const filePath = entry.path;
-    const untracked = code.includes('?');
-    const stat = stats.get(filePath);
-    const file = { status: statusLetter(code), path: filePath, added: stat?.added || 0, deleted: stat?.deleted || 0, binary: stat?.binary === true, patch: '' };
-    if (!truncated && patched < DIFF_MAX_PATCH_FILES) {
-      let patch = '';
-      if (untracked) {
-        const preview = untrackedPreview(dir, filePath);
-        file.binary = preview.binary;
-        file.added = preview.added;
-        if (preview.clipped) file.partial = true;
-        file.deleted = 0;
-        patch = preview.patch;
-      } else {
-        const paths = entry.oldPath ? [entry.oldPath, filePath] : [filePath];
-        patch = lib.gitCapture(dir, ['--literal-pathspecs', 'diff', '--relative', ...base, '--', ...paths]) || '';
-        if (patch.startsWith('Binary files') || patch.startsWith('GIT binary patch')) file.binary = true;
-      }
-      patched += 1;
-      const bytes = Buffer.byteLength(patch);
-      if (bytes <= remaining) { file.patch = patch; remaining -= bytes; }
-      else if (patch.length) truncated = true;
-    } else {
-      truncated = true;
-      if (untracked) file.partial = true;
-    }
-    files.push(file);
-  }
-  const summary = files.reduce((acc, file) => ({ files: acc.files + 1, added: acc.added + file.added, deleted: acc.deleted + file.deleted }), { files: 0, added: 0, deleted: 0 });
-  return { ok: true, ...snapshot, summary, files, truncated, partial: files.some((f) => f.partial) };
+  return history('diff', { dir: workspace({ workspace: effectiveWorkspace(p) }),
+    convId: requestedConvId(p), runId: p.runId, lazy: p.lazy === '1', file: p.file });
 }
 
 /** 历史会话预览：只读最近几轮问答与工具调用，供控制台「预览」与当前对话记录使用。 */
@@ -335,7 +243,7 @@ function updateStatus() {
   return { ok: true, state: updatePlugin.collapseStaleStatus(), currentVersion: currentPluginVersion() };
 }
 
-const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/update': ['GET', update], '/api/update/start': ['POST', updateStart], '/api/update/status': ['GET', updateStatus], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/healthz': ['GET', () => ({ ok: true })] };
+const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/update': ['GET', update], '/api/update/start': ['POST', updateStart], '/api/update/status': ['GET', updateStatus], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/api/extend': ['POST', extend], '/api/continue': ['POST', resume], '/healthz': ['GET', () => ({ ok: true })] };
 
 // 前端拆成 index.html / console.css / console.js 三个文件，这里读模板并内联成单文件，
 // 宿主只注册 app.page('/', html)，独立调试也只需要一次 GET / 就能渲染。

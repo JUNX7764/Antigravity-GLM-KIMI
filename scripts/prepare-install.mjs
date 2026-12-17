@@ -49,7 +49,7 @@ export function prepareInstall(source, destination, installDir) {
   if (fenceLength > 3) skill = skill.replace(/^```(bash)?$/gm, (_match, lang = '') => `${'`'.repeat(fenceLength)}${lang}`);
   fs.writeFileSync(skillFile, skill);
   const ruleFile = path.join(destination, docs[1]);
-  const rule = fs.readFileSync(ruleFile, 'utf8').replace('插件目录中的 `skills/kimi/SKILL.md`', () => inlineCode(path.join(installDir, docs[0])));
+  const rule = fs.readFileSync(ruleFile, 'utf8').replaceAll('插件目录中的 `skills/kimi/SKILL.md`', () => inlineCode(path.join(installDir, docs[0])));
   fs.writeFileSync(ruleFile, rule);
 }
 

@@ -409,3 +409,43 @@ test('Git 任务摘要识别首次提交；缺少基线 HEAD 的旧状态不把�
   assert.deepEqual(lib.summarizeRunGit(project, { statusBefore: '' }, after).changedFiles, []);
   assert.deepEqual(lib.finalizeOrphan({ workspace: project, git: { ...before, statusBefore: '' } }).git.changedFiles, ['新 文件.txt']);
 });
+
+test('同 ID 跨供应商、缺少历史、用量别名和真实提供方冲突都不会误续聊', () => {
+  const dir = path.join(temp, 'routes');
+  fs.mkdirSync(path.join(dir, 'agents/main'), { recursive:true });
+  const local = { alias:'local/q', provider:'local', model:'same', providerType:'openai', isLocal:true };
+  const cloud = { ...local, alias:'cloud/q', provider:'cloud', isLocal:false };
+  const config = { models:[cloud, local] };
+  const write = events => fs.writeFileSync(path.join(dir,'agents/main/wire.jsonl'),events.map(JSON.stringify).join('\n'));
+  const check = target => lib.checkSessionModelCompat(dir,target.alias,config);
+  const reply = { type:'turn.ended',replyModel:{ model:'same', provider:'openai' } };
+  assert.equal(check(cloud).ok, false);
+  write([reply]);
+  assert.equal(check(cloud).ok, false);
+  write([{ type:'profile.bind', modelAlias:local.alias },reply]);
+  assert.equal(check(local).ok, true);
+  assert.equal(check(cloud).switchesCloudLocal, true);
+  write([{type:'profile.bind',modelAlias:cloud.alias},{type:'usage.record',usageScope:'turn',model:local.alias},reply]);
+  assert.equal(check(cloud).ok, false);
+  assert.equal(check(local).ok, true);
+  write([{type:'usage.record',model:cloud.alias},{ ...reply,replyModel:{model:'same',provider:'local'} }]);
+  assert.equal(check(cloud).ok, false);
+  assert.equal(check(local).ok, false);
+});
+
+test('续时按对话、目录、任务、原期限做原子校验；心跳不算进展', () => {
+  const now=Date.now();
+  const run = {runId:'x',convId:'conv-a',workspace:temp,startedAt:now-1000,status:'running',
+    deadlineAt:now+60000,supervisorPid:process.pid,idleMs:3000,updatedAt:now};
+  const state={runs:{x:run}};
+  const extend=(id='conv-a', dir=temp, key='x', expected=now+60000)=>lib.extendDeadline(state,id,dir,key,expected,now);
+  assert.equal(lib.runDeadline(run).at,now+2000);
+  assert.throws(()=>extend('conv-b'));
+  assert.throws(()=>extend('conv-a',path.join(temp,'sub')));
+  assert.throws(()=>extend('conv-a',temp,'y'));
+  assert.equal(extend(),now+960000);
+  assert.equal(lib.runDeadline(run).at,now+902000);
+  assert.throws(()=>extend());
+  run.stopRequested=true;
+  assert.throws(()=>extend('conv-a',temp,'x',run.deadlineAt));
+});

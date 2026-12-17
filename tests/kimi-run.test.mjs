@@ -250,6 +250,9 @@ test('监督结束后按日志恢复新会话，下一次派活续聊且不覆�
   const sessions = path.join(dir, 'sessions.json');
   fs.writeFileSync(sessions, JSON.stringify([{ id: 'session_fake', workDir: workspace }]));
   const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: sessions };
+  const agent = path.join(home, 'sessions', 'recovery', 'session_fake', 'agents', 'main');
+  fs.mkdirSync(agent, { recursive: true });
+  fs.writeFileSync(path.join(agent, 'wire.jsonl'), JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED }) + '\n');
   const scope = [workspace, '--conv-id', 'recover'];
   const bind = ['bind', ...scope, '--model', SUPPORTED];
   const status = () => run(['status', ...scope], extra).data;
@@ -500,11 +503,11 @@ test('有档位的续聊验证历史状态，off 拦截，default 使用会话�
   fs.writeFileSync(sessionsFile, JSON.stringify([{ id: 'session_effort', workDir: workspace, sessionDir }]));
   const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: path.join(isolated, 'launch.log') };
   const args = ['run', workspace, '--model', SUPPORTED, '--session', 'session_effort', '--effort', 'low', '--prompt', '续聊'];
-  fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', thinkingEffort: 'high' }) + '\n');
+  fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED, thinkingEffort: 'high' }) + '\n');
   const ok = run(args, extra);
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(JSON.parse(fs.readFileSync(extra.FAKE_RUN_LOG, 'utf8').trim()).effort, 'low');
-  fs.appendFileSync(wire, JSON.stringify({ type: 'profile.bind', thinkingEffort: 'off' }) + '\n');
+  fs.appendFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED, thinkingEffort: 'off' }) + '\n');
   const off = run(args, extra);
   assert.equal(off.data.blocked.code, 'EFFORT_ISOLATION_UNSUPPORTED');
   const defaultArgs = args.map((x) => x === 'low' ? 'default' : x);
@@ -636,7 +639,7 @@ test('历史会话沿用相同档位，切换时等待明确选择，未匹配�
   fs.mkdirSync(path.join(sessionDir, 'agents/main'), { recursive: true });
   fs.mkdirSync(path.join(data, 'locks'));
   const wire = path.join(sessionDir, 'agents/main/wire.jsonl');
-  fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', thinkingEffort: 'high' }) + '\n');
+  fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED, thinkingEffort: 'high' }) + '\n');
   extra.FAKE_SESSIONS = path.join(dir, 'list');
   fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_old', workDir: workspace, sessionDir }]));
   const args = [workspace, '--model', SUPPORTED, '--session', 'session_old', '--conv-id', 'keep-me'];
@@ -783,4 +786,90 @@ test('run Git 摘要包含任务内已提交和未提交的文件，只统计当
   assert.deepEqual(result.data.run.git.changedFiles.sort(), ['committed.txt', 'dirty.txt']);
   assert.match(result.data.run.git.status, /dirty\.txt/);
   assert.doesNotMatch(result.data.run.git.status, /committed\.txt|outside\.txt/);
+});
+
+test('超时后仅原绑定可安全续跑，不重复派活、不切换到同名的新端点', () => {
+  const dir = path.join(temp, 'safe-resume');
+  const wd = path.join(dir, 'workspace');
+  const kh = path.join(dir, 'home');
+  const agent = path.join(kh, 'sessions', 'test', 'session_resume_safe', 'agents', 'main');
+  for (const folder of [wd,agent]) fs.mkdirSync(folder, { recursive: true });
+  const cfg = path.join(kh, 'config.toml');
+  fs.writeFileSync(cfg, CONFIG);
+  const extra = { KIMI_CODE_HOME: kh, KIMI_COLLABORATOR_STATE_HOME: dir,
+    FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: path.join(dir, 'calls') };
+  fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_resume_safe', workDir: wd }]));
+  fs.writeFileSync(path.join(agent, 'wire.jsonl'), JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED }));
+  const scope = [wd, '--conv-id', 'safe-resume'];
+  assert.equal(run(['bind', ...scope, '--model', SUPPORTED, '--session', 'session_resume_safe'], extra).status, 0);
+  const timeout = run(['run', ...scope, '--prompt', '原任务', '--timeout', '30', '--idle-timeout', '1'], { ...extra, FAKE_DELAY_MS: '5000' });
+  assert.equal(timeout.data.run?.status, 'timeout', timeout.stderr);
+  assert.equal(timeout.data.run.timeoutReason, 'idle');
+  const args = ['run', ...scope, '--resume-run', timeout.data.run.runId];
+  for (const bad of [[...args, '--new-session'], [...args, '--prompt', '改任务'], [...args, '--allow-concurrent'],
+    [...args, '--conv-id', 'other'], [...args, '--force-resume']]) {
+    assert.equal(run(bad, extra).data.blocked.code, 'CONTINUATION_CHANGED');
+  }
+  fs.writeFileSync(cfg, CONFIG.replace('example.invalid','other.invalid'));
+  assert.equal(run(args, extra).data.blocked.code, 'CONTINUATION_CHANGED');
+  assert.equal(run(['run', ...scope, '--prompt','不能串线'], extra).data.blocked.code, 'MODEL_ROUTE_CHANGED');
+  fs.writeFileSync(cfg, CONFIG);
+  const next = run(args, extra);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.data.run.continuedFrom, timeout.data.run.runId);
+  assert.equal(next.data.run.resumedSession, true);
+  assert.equal(run(args, extra).data.blocked.code, 'CONTINUATION_CHANGED');
+  assert.equal(fs.readFileSync(extra.FAKE_RUN_LOG, 'utf8').trim().split('\n').length, 2);
+});
+
+test('输出可重置无进展时限，总时限独立；错误时限不派活', () => {
+  const dir = path.join(temp, 'timers');
+  fs.mkdirSync(dir);
+  const fake = path.join(dir, 'test-timing');
+  fs.writeFileSync(fake, fs.readFileSync(env.KIMI_BIN, 'utf8').replace('if (process.env.FAKE_DELAY_MS)', [
+    'for(let i=0;i<5;i++){',
+    ' console.log(JSON.stringify({ role: "tool", content: "tick" }));',
+    ' Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,330);',
+    '}',
+    'if (process.env.FAKE_DELAY_MS)',
+  ].join('\n')), { mode: 0o755 });
+  const extra = { KIMI_BIN: fake, KIMI_COLLABORATOR_STATE_HOME: dir };
+  const args = ['run', dir, '--model', SUPPORTED, '--prompt', '检查计时', '--idle-timeout', '1', '--timeout'];
+  for (const bad of ['-1','abc','1.5','Infinity']) assert.equal(run([...args, bad], extra).status, 2);
+  const ok = run([...args, '5'], extra);
+  assert.equal(ok.data.run?.status, 'done', ok.stderr);
+  const short = run([...args, '1'], extra);
+  assert.equal(short.data.run?.timeoutReason, 'total', short.stderr);
+});
+
+test('手动延时在下一次心跳后保留，旧截止时间不再结束运行中的任务', async () => {
+  const lib = await import('../skills/kimi/scripts/kimi-lib.mjs');
+  const dir = path.join(temp, 'live-extension');
+  fs.mkdirSync(dir);
+  const child = spawn(process.execPath, [runner, 'run', dir, '--model', SUPPORTED, '--conv-id', 'extend-live',
+    '--timeout', '2', '--idle-timeout','2', '--prompt','延时验证'], {
+    env: { ...env, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_DELAY_MS:'3100' },
+  });
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  const finished = new Promise(resolve => child.once('close',resolve));
+  const previous = process.env.KIMI_COLLABORATOR_STATE_HOME;
+  try {
+    process.env.KIMI_COLLABORATOR_STATE_HOME=dir;
+    const until = Date.now()+8000;
+    let live;
+    while (!live?.pid && Date.now()<until) {
+      await new Promise(resolve=>setTimeout(resolve,50));
+      live=lib.readStatus().activeRun;
+    }
+    assert.ok(live?.pid);
+    lib.updateStatus(s=>lib.extendDeadline(s,'conv-extend-live',dir,live.runId,live.deadlineAt));
+    assert.equal(await finished,0,output);
+    const result = JSON.parse(output).run;
+    assert.equal(result.status,'done');
+    assert.equal(result.deadlineAt,live.deadlineAt+900000);
+  } finally {
+    if (previous === undefined) delete process.env.KIMI_COLLABORATOR_STATE_HOME;
+    else process.env.KIMI_COLLABORATOR_STATE_HOME=previous;
+  }
 });
