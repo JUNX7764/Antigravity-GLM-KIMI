@@ -25,7 +25,7 @@ import fs from "node:fs";
 import { observeTask, taskNotice, taskSummary } from "./task-events.mjs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -1738,7 +1738,7 @@ export function reconcileStaleRuns(status, finalize) {
   const changed = [];
   for (const run of activeRuns(status)) {
     const kimiAlive = run.pid ? isPidAlive(run.pid) : false;
-    const supervisorAlive = run.supervisorPid ? isPidAlive(run.supervisorPid) : false;
+    const supervisorAlive = run.supervised !== false && isPidAlive(run.supervisorPid);
     if (kimiAlive || supervisorAlive) continue;
     const finished = finalize(run);
     status.runs[run.runId] = finished;
@@ -1753,13 +1753,15 @@ export const ORPHAN_INTERRUPTED_NOTE = "监督进程已退出，Kimi 也已结�
 /**
  * 收口遗留任务：Kimi 与监督进程都不在了，却没人写回结果，只能按落盘的 stream 日志补采。
  * 日志里有 session.resume_hint（只在正常结束时输出）且没有错误事件，说明 Kimi 已在独立进程组里自行跑完，按完成处理；
- * 日志里有明确的错误事件则按失败处理；其余情况（被信号结束等）记为 orphaned。
+ * 已记录明确错误时按失败处理。其余按实际送达的超时或手动停止信号归类，证据不足时记为 orphaned。
  */
 export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   const git = gitSnapshot(run.workspace);
   const recovered = readStreamLog(run.logFile);
-  const completed = Boolean(recovered?.completed);
-  const failed = !completed && Boolean(recovered?.apiError || recovered?.cliErrorLine);
+  const failed = Boolean(recovered?.apiError || recovered?.cliErrorLine || run.apiError || run.cliErrorLine);
+  const completed = !failed && Boolean(recovered?.completed);
+  const timedOut = !completed && !failed && Boolean(run.timeoutSignaledAt);
+  const stopped = !completed && !failed && !timedOut && Boolean(run.stopSignaledAt);
   // 日志最后一次写入的时间 ≈ Kimi 真正跑完的时间（监督进程只记录到它自己退出为止）
   const startedAt = run.startedAt || 0;
   let logMtime = 0;
@@ -1768,21 +1770,22 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   } catch {
     // 日志文件不存在或已被清理
   }
-  const finishedAt = completed && logMtime > startedAt ? logMtime : run.updatedAt || Date.now();
+  const signalTime = timedOut ? run.timeoutSignaledAt : stopped ? run.stopSignaledAt : 0;
+  const finishedAt = signalTime ? Math.max(signalTime, logMtime) : completed && logMtime > startedAt ? logMtime : run.updatedAt || Date.now();
   const durationS = Math.max(0, Math.round((finishedAt - (startedAt || finishedAt)) / 1000));
   return {
     ...run,
-    status: completed ? "done" : failed ? "failed" : "orphaned",
+    status: completed ? "done" : failed ? "failed" : timedOut ? "timeout" : stopped ? "stopped" : "orphaned",
     finishedAt,
     durationS,
     elapsedS: durationS,
-    step: completed ? "已完成（后台跑完）" : failed ? "失败" : "已结束（未监督）",
+    step: completed ? "已完成（后台跑完）" : failed ? "失败" : timedOut ? "超时中断" : stopped ? "已中断" : "已结束（未监督）",
     active: false,
     note: completed
       ? "监督进程已退出，Kimi 在独立进程组内自行跑完；退出码未能收集，结果与改动摘要为事后补采"
       : failed
         ? "监督进程已退出，Kimi 自行结束并报错；以下信息按日志补采"
-        : interruptedNote,
+        : signalTime ? "停止信号已送达，已确认进程退出，退出码未能收集" : interruptedNote,
     sessionId: run.sessionId || recovered?.sessionId || null,
     cliVersion: recovered?.cliVersion || run.cliVersion || null,
     finalMessage: recovered?.finalMessage || run.finalMessage || "",
@@ -1803,7 +1806,7 @@ export function selectOrphanCandidates(status) {
   const candidates = [];
   for (const run of activeRuns(status)) {
     const kimiAlive = run.pid ? isPidAlive(run.pid) : false;
-    const supervisorAlive = run.supervisorPid ? isPidAlive(run.supervisorPid) : false;
+    const supervisorAlive = run.supervised !== false && isPidAlive(run.supervisorPid);
     if (kimiAlive || supervisorAlive) continue;
     candidates.push(run);
   }
@@ -1964,16 +1967,28 @@ export function isPidAlive(pid) {
   }
 }
 
-export function listProcesses() {
-  const res = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,command="], { encoding: "utf8", timeout: 8000, maxBuffer: 32 * 1024 * 1024 });
-  if (res.error || res.status !== 0) return [];
+const psArgs = ["-axo", "pid=,ppid=,pgid=,command="];
+const psOptions = { encoding: "utf8", timeout: 8000, maxBuffer: 32 * 1024 * 1024 };
+
+function parseProcesses(stdout) {
   const out = [];
-  for (const line of res.stdout.split("\n")) {
+  for (const line of stdout.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
     if (!match) continue;
     out.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), command: match[4] });
   }
   return out;
+}
+
+export function listProcesses() {
+  const result = spawnSync("ps", psArgs, psOptions);
+  return result.status === 0 && !result.error ? parseProcesses(result.stdout) : [];
+}
+
+export function listProcessesAsync(timeout = psOptions.timeout) {
+  return new Promise((resolve) => {
+    execFile("ps", psArgs, { ...psOptions, timeout }, (error, stdout) => resolve(error ? [] : parseProcesses(stdout)));
+  });
 }
 
 /**

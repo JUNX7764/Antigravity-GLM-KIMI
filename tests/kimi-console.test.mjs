@@ -168,7 +168,7 @@ test('show-session reports workDir, projectWorkDir, then unknown', () => {
   }
 });
 
-test('browser clears selected and rejected before pending and failed requests', async (t) => {
+test('关闭跨目录显示时立即撤销其他目录的草稿及续聊确认，不受请求延迟或失败影响', async (t) => {
   if (!process.env.PLAYWRIGHT_CORE || !process.env.CHROME_PATH) return t.skip('set PLAYWRIGHT_CORE and CHROME_PATH to run browser regression');
   const { chromium } = await import(process.env.PLAYWRIGHT_CORE);
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
@@ -211,7 +211,7 @@ test('browser clears selected and rejected before pending and failed requests', 
   fail = true; release(); await page.getByText('模拟失败').waitFor();
   await page.locator('#handoff').click(); await page.waitForTimeout(100); assert.equal(posts.at(-1).sessionId, '');
   hold = false; fail = false; await page.locator('#showAll').check(); await sessionRow('other').waitFor();
-  // A mismatch parks the choice in rejected; hiding it must prevent force-resume from restoring it.
+  // 隐藏跨目录选择后，不得继续沿用它的强制续聊确认。
   mismatch = true;
   await page.locator('#showAll').uncheck(); await page.locator('#showAll').check(); await sessionRow('other').waitFor();
   await sessionRow('other').click(); await page.getByText(/与当前模型不同/).waitFor();
@@ -365,10 +365,13 @@ test('多对话任务归属隔离：/api/stop 不误停其他对话的任务', a
   assert.equal(state.runs['run-stop-a'].status, 'running');
   assert.equal(state.runs['run-stop-b'].status, 'running');
 
-  const allowed = await api('/api/stop', { workspace: current, convId: 'conv-stop-a', runId: 'run-stop-a' });
-  assert.equal(allowed.status, 200, JSON.stringify(allowed.data));
+  // liveRun 用测试进程模拟存活 PID。即便归属对话正确，也不应假报已停止。
+  const unrelated = await api('/api/stop', { workspace: current, convId: 'conv-stop-a', runId: 'run-stop-a' });
+  assert.equal(unrelated.status, 400, JSON.stringify(unrelated.data));
+  assert.match(unrelated.data.error, /无法确认/);
   state = JSON.parse(fs.readFileSync(statusFile(), 'utf8'));
-  assert.ok(!['starting', 'running'].includes(state.runs['run-stop-a'].status), state.runs['run-stop-a'].status);
+  assert.equal(state.runs['run-stop-a'].status, 'running');
+  assert.notEqual(state.runs['run-stop-a'].stopRequested, true);
   assert.equal(state.runs['run-stop-b'].status, 'running', '另一个对话的任务必须原封不动');
 
   const b = await api(statusQuery('conv-stop-b'));
@@ -439,6 +442,18 @@ test('控制台默认绑定 auto，并返回 CLI 能力', async () => {
   assert.equal(bound.data.binding.permissionMode, 'auto');
 });
 
+test('省略权限时保留已绑定或项目记忆中的 yolo', async () => {
+  const dir = fs.mkdtempSync(path.join(temp, 'permission-project-'));
+  const target = { workspace: dir, convId: 'conv-keep-yolo', model };
+  const initial = await api('/api/bind', { ...target, permissionMode: 'yolo' });
+  assert.equal(initial.data.binding.permissionMode, 'yolo');
+  for (const convId of [target.convId, 'conv-keep-yolo-next']) {
+    const response = await api('/api/bind', { ...target, convId });
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    assert.equal(response.data.binding.permissionMode, 'yolo');
+  }
+});
+
 test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
   if (!process.env.PLAYWRIGHT_CORE || !process.env.CHROME_PATH) return t.skip('set PLAYWRIGHT_CORE and CHROME_PATH to run browser regression');
   const { chromium } = await import(process.env.PLAYWRIGHT_CORE);
@@ -447,26 +462,54 @@ test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   await page.addInitScript((workspace) => { window.sidecar = { conversationId: 'ui-permission', getWorkspaceUris: async () => [new URL('file://' + workspace).href], fetch: window.fetch.bind(window), agent: { sendMessage: async () => {} } }; }, current);
-  let supported = false;
+  let supported = false, bound = true;
   const posts = [];
   await page.route('**/api/status?**', async (route) => {
     const response = await route.fetch(); const body = await response.json();
     body.cliCapabilities = { promptAcceptsPermissionFlags: supported };
-    body.binding = { model, permissionMode: 'yolo' };
+    body.binding = bound ? { model, permissionMode: 'yolo' } : null;
+    body.defaults = { model, permissionMode: 'yolo' };
     return route.fulfill({ response, json: body });
   });
   await page.route('**/api/bind', async (route) => { posts.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true, message: 'done' } }); });
   await page.goto(base);
   await page.waitForFunction(() => document.getElementById('workspace').textContent.includes('当前工作目录'));
   assert.equal(await page.locator('#permissionSelector').isHidden(), true);
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(await page.isVisible('#permissionChange'), true);
+  assert.equal(await page.isHidden('#contextDraft'), true);
+  await page.check('#confirmAuto');
+  assert.equal(await page.isVisible('#contextDraft'), true);
+  await page.click('#revertDraft');
+  assert.equal(await page.isChecked('#confirmAuto'), false);
+  assert.equal(await page.isDisabled('#apply'), true);
+  await page.check('#confirmAuto');
+  await page.selectOption('#model', effortModel);
+  assert.equal(await page.isChecked('#confirmAuto'), false);
+  await page.selectOption('#model', model);
+  await page.check('#confirmAuto');
+  await page.check('#showAll');
+  await page.click('[data-session-id="other"] .session-main');
+  assert.equal(await page.isChecked('#confirmAuto'), false);
+  assert.equal(await page.isHidden('#permissionChange'), true);
+  await page.uncheck('#showAll');
+  assert.equal(await page.isDisabled('#apply'), true);
+  await page.check('#confirmAuto');
   await page.locator('#apply').click();
   assert.equal(posts.at(-1).permissionMode, 'auto');
+  bound = false;
+  await page.locator('#refresh').click();
+  await page.waitForFunction(() => document.getElementById('lock').textContent === '未锁定');
+  assert.equal(await page.isVisible('#permissionChange'), true);
+  assert.equal(await page.isChecked('#confirmAuto'), false);
+  assert.equal(await page.isDisabled('#apply'), true);
   supported = true;
   await page.locator('#refresh').click();
   await page.waitForSelector('#permissionSelector:not([hidden])');
   assert.equal(await page.locator('input[name=permission]:checked').inputValue(), 'yolo');
   await page.locator('#apply').click();
   assert.equal(posts.at(-1).permissionMode, 'yolo');
+  assert.equal(posts.at(-1).bindingRevision, 'none');
   await page.locator('input[name=permission][value=auto]').check();
   await page.locator('#apply').click();
   assert.equal(posts.at(-1).permissionMode, 'auto');
@@ -659,6 +702,11 @@ test('控制台草稿脏态：初始不误报，改模型或思考档位后提�
   page.setDefaultTimeout(5000);
   await page.addInitScript((workspace) => { window.sidecar = { conversationId: 'ui-draft', getWorkspaceUris: async () => [new URL('file://' + workspace).href], fetch: window.fetch.bind(window), agent: { sendMessage: async () => {} } }; }, current);
   await page.goto(base);
+  await page.waitForSelector('[data-session-id="current"]');
+  // 历史显示的是另一个模型，保留绑定供交接，但不能静默续聊或替换为新会话。
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(await page.isChecked('[data-session-id="current"] input'), true);
+  assert.equal(await page.isEnabled('#handoff'), true);
   await page.waitForFunction(() => document.getElementById('workspace').textContent.startsWith('当前工作目录：'));
   await page.waitForSelector('#effort input[type=radio]:not([disabled])');
 
@@ -677,6 +725,8 @@ test('控制台草稿脏态：初始不误报，改模型或思考档位后提�
   assert.equal(await page.locator('#contextDraft').isHidden(), true);
   assert.equal(await page.locator('#effort input:checked').inputValue(), 'low');
   assert.equal(await page.locator('#apply').textContent(), '原位续聊并同步');
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(await page.isChecked('[data-session-id="current"] input'), true);
 
   // 改模型 → 脏态 → 还原回生效模型
   await page.locator('#model').selectOption(model);
@@ -721,10 +771,12 @@ test('控制台跨模型冲突可一键切回原模型，预览不会误选会�
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.getElementById('previewDialog').open);
 
-  // 点会话行：跨模型冲突，默认新开会话并给出切回入口
+  // 跨模型冲突保留选择，等待显式决定。
   await other.click();
   await page.getByText(/与当前模型不同/).waitFor();
-  assert.equal(await other.locator('input').isChecked(), false, '冲突时默认新开会话');
+  assert.equal(await other.locator('input').isChecked(), true);
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(await fresh.locator('input').isChecked(), false);
   assert.equal(await page.locator('#useSessionModel').isVisible(), true);
   assert.equal(await page.locator('#forceRow').isVisible(), true);
 
@@ -1027,10 +1079,15 @@ test('强制续聊只对确认的会话生效，搜索后不能提交隐藏的�
   await page.check('#force');
   await page.click('[data-session-id="blank"] .session-main');
   assert.equal(await page.isChecked('#force'), false);
-  assert.equal(await page.isChecked('[data-session-id=""] input'), true);
+  assert.equal(await page.isChecked('[data-session-id="blank"] input'), true);
+  assert.equal(await page.isDisabled('#apply'), true);
   await page.check('#force');
   await page.fill('#search', 'none-found');
   await page.waitForFunction(() => document.querySelector('#searchCount').textContent === '0 条');
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(await page.isDisabled('#handoff'), true);
+  assert.equal(await page.isChecked('#force'), false);
+  await page.click('[data-session-id=""] .session-main');
   await page.click('#apply');
   await page.waitForFunction(() => document.querySelector('#notice').dataset.tone === 'success');
   assert.equal(posts.at(-1).sessionId, '');
@@ -1284,6 +1341,9 @@ test('分页界面保留首屏外绑定，可加载更多并兼容旧接口', br
   await page.goto(base);
   await page.waitForSelector('[data-session-id="ui-page64"]');
   assert.equal(await page.isChecked('[data-session-id="ui-page64"] input'), true);
+  assert.equal(await page.isDisabled('#apply'), true, '缺少历史记录时不能自动续聊');
+  assert.equal(await page.isHidden('#contextDraft'), true);
+  assert.match(await page.textContent('#mismatch'), /无法核验/);
   assert.equal(await page.isVisible('#sessionsMore'), true);
   await page.click('#sessionsMore');
   await page.waitForSelector('[data-session-id="ui-page35"]');
@@ -1314,15 +1374,138 @@ test('交接期间新绑定不被清除，兼容旧版无 revision 记录', asyn
   } finally { for (const file of [slow, slow + '.started']) fs.rmSync(file, { force: true }); }
 });
 
-test('已确认跨模型续聊可重复同步，改目标后确认不沿用', browserOnly, async (t) => {
+test('表单打开后另一对话改为 yolo，提交时不能用隐藏的旧 auto 覆盖', browserOnly, async (t) => {
+  const id = 'conv-unbound-permission';
+  const target = params(current, { convId: 'conv-change-project-mode' });
+  const restore = await api('/api/bind', target);
+  assert.equal(restore.data.binding.permissionMode, 'auto');
+  t.after(async () => { await api('/api/bind', target); });
+  const page = await consolePage(t, id);
+  await page.goto(base);
+  await page.waitForSelector('#apply:enabled');
+  assert.equal(await page.isHidden('#permissionSelector'), true);
+  assert.equal(await page.isHidden('#permissionChange'), true);
+  // 等浏览器发出原表单，再变更项目设置，排除轮询时序干扰。
+  await page.route('**/api/bind', async route => {
+    const changed = await api('/api/bind', { ...target, permissionMode: 'yolo' });
+    assert.equal(changed.data.binding.permissionMode, 'yolo');
+    await route.continue();
+  });
+  const response = page.waitForResponse(r => r.url().endsWith('/api/bind'));
+  await page.click('#apply');
+  const result = await response;
+  assert.equal(Object.hasOwn(result.request().postDataJSON(), 'permissionMode'), false);
+  assert.equal((await result.json()).binding.permissionMode, 'yolo');
+  await page.waitForSelector('#permissionChange');
+  assert.equal(await page.isDisabled('#apply'), true);
+});
+
+test('隐藏权限时从 auto 项目切到 yolo 项目，绑定保留目标权限且改用 auto 须单独确认', browserOnly, async (t) => {
+  const id = 'conv-cross-permission';
+  const initial = await api('/api/bind', params(current, { convId: id, sessionId: 'current' }));
+  assert.equal(initial.data.binding.permissionMode, 'auto');
+  const target = await api('/api/bind', params(other, { convId: 'conv-target-yolo', permissionMode: 'yolo' }));
+  assert.equal(target.data.binding.permissionMode, 'yolo');
+  const page = await consolePage(t, id);
+  await page.goto(base);
+  await page.waitForSelector('[data-session-id="current"] input:checked');
+  await page.check('#showAll');
+  await page.click('[data-session-id="other"] .session-main');
+  assert.equal(await page.isHidden('#permissionSelector'), true);
+  assert.match(await page.textContent('#sessionDirHint'), /沿用目标项目的权限/);
+  const response = page.waitForResponse(r => r.url().endsWith('/api/bind'));
+  await page.click('#apply');
+  const result = await response;
+  assert.equal(Object.hasOwn(result.request().postDataJSON(), 'permissionMode'), false);
+  assert.equal((await result.json()).binding.permissionMode, 'yolo');
+  await page.waitForSelector('[data-session-id="other"] input:checked');
+  await page.waitForSelector('#permissionChange');
+  assert.equal(await page.isChecked('#confirmAuto'), false);
+  assert.equal(await page.isDisabled('#apply'), true);
+  const after = (await api(statusQuery(id))).data;
+  assert.equal(after.workspace, other);
+  assert.equal(after.binding.permissionMode, 'yolo');
+  assert.equal(after.defaults.permissionMode, 'yolo');
+  await page.check('#confirmAuto');
+  const explicit = page.waitForResponse(r => r.url().endsWith('/api/bind'));
+  await page.click('#apply');
+  assert.equal((await (await explicit).json()).binding.permissionMode, 'auto');
+});
+
+test('搜索无结果再清空仍交接原历史，只有主动新开才提交空会话', browserOnly, async (t) => {
+  const id = 'conv-search-handoff';
+  const bindCurrent = async () => {
+    const initial = await api('/api/bind', params(current, { convId: id, sessionId: 'current' }));
+    assert.equal(initial.status, 200, JSON.stringify(initial.data));
+    return initial.data.binding;
+  };
+  const page = await consolePage(t, id);
+  const binding = await bindCurrent();
+  await page.goto(base);
+  const selected = page.locator('[data-session-id="current"] input');
+  await selected.waitFor();
+  assert.equal(await selected.isChecked(), true);
+  await page.fill('#search', '一条也搜不到');
+  await page.waitForFunction(() => document.getElementById('searchCount').textContent === '0 条');
+  assert.equal(await page.isChecked('[data-session-id=""] input'), false);
+  assert.equal(await page.isHidden('#contextDraft'), true);
+  await page.click('#searchClear');
+  await selected.waitFor();
+  assert.equal(await selected.isChecked(), true);
+  assert.equal(await page.isHidden('#contextDraft'), true);
+  const handoff = async () => {
+    const response = page.waitForResponse(r => r.url().endsWith('/api/handoff'));
+    await page.click('#handoff');
+    const result = await response;
+    const data = await result.json();
+    assert.equal(result.status(), 200, JSON.stringify(data));
+    await page.waitForFunction(() => document.getElementById('lock').textContent === '未锁定');
+    assert.equal((await api(statusQuery(id))).data.binding, null);
+    return { body: result.request().postDataJSON(), packet: data.packet };
+  };
+  const original = await handoff();
+  assert.equal(original.body.bindingRevision, binding.revision);
+  assert.equal(original.body.sessionId, 'current');
+  assert.equal(original.packet.title, 'Current');
+  assert.match(original.packet.text, /助手第一段/);
+  const next = await bindCurrent();
+  await page.reload();
+  await selected.waitFor();
+  await page.click('[data-session-id=""] .session-main');
+  const fresh = await handoff();
+  assert.equal(fresh.body.bindingRevision, next.revision);
+  assert.equal(fresh.body.sessionId, '');
+  assert.equal(fresh.packet.summary.turns.length, 0);
+  assert.doesNotMatch(fresh.packet.text, /助手第一段/);
+});
+
+test('旧窗口交接不能覆盖另一窗口刚创建或重新绑定的会话', async () => {
+  const convId = 'conv-stale-handoff';
+  const data = params(current, { convId, sessionId: 'current' });
+  const first = (await api('/api/bind', data)).data.binding;
+  const next = (await api('/api/bind', data)).data.binding;
+  for (const bindingRevision of ['none', first.revision]) {
+    const res = await api('/api/handoff', { ...data, bindingRevision });
+    assert.equal(res.status, 409);
+    assert.match(res.data.error, /绑定已变更/);
+    assert.equal((await api(statusQuery(convId))).data.binding.revision, next.revision);
+  }
+});
+
+async function approvedSession(t, id) {
   const wire = path.join(home, 'sessions/fixtures/other/agents/main/wire.jsonl');
   const original = fs.readFileSync(wire, 'utf8');
   fs.appendFileSync(wire, '\n' + JSON.stringify({ type: 'turn.ended', turnId: 1, replyModel: { provider: 'kimi-code', model: 'fake-effort' } }));
   t.after(() => fs.writeFileSync(wire, original));
-  const id = 'conv-ui-approved';
   const initial = await api('/api/bind', { workspace: other, convId: id, model, permissionMode: 'auto', sessionId: 'other', forceResume: true });
   assert.equal(initial.status, 200, JSON.stringify(initial.data));
   assert.ok(initial.data.binding.forceResumeApproval);
+  return initial;
+}
+
+test('已确认跨模型续聊可重复同步，改目标后确认不沿用', browserOnly, async (t) => {
+  const id = 'conv-ui-approved';
+  const initial = await approvedSession(t, id);
   const page = await consolePage(t, 'ui-approved');
   const posts = [];
   page.on('request', (req) => { if (req.url().endsWith('/api/bind')) posts.push(req.postDataJSON()); });
@@ -1333,15 +1516,63 @@ test('已确认跨模型续聊可重复同步，改目标后确认不沿用', br
   assert.equal(await page.isHidden('#forceRow'), true);
   await page.click('#apply');
   await page.waitForFunction(() => document.getElementById('notice').dataset.tone === 'success');
-  assert.equal(posts.at(-1).sessionId, 'other'); assert.equal(posts.at(-1).forceResume, true);
+  assert.equal(posts.at(-1).sessionId, 'other'); assert.equal(posts.at(-1).forceResume, false);
+  assert.equal(posts.at(-1).resumeApprovalId, initial.data.binding.forceResumeApproval.id);
+  assert.equal(posts.at(-1).bindingRevision, initial.data.binding.revision);
+  assert.equal(posts.at(-1).modelRoute, initial.data.binding.route);
   const rebound = (await api('/api/status?' + new URLSearchParams({ workspace: current, convId: id }))).data.binding;
-  assert.ok(rebound.forceResumeApproval);
+  assert.equal(rebound.forceResumeApproval.id, initial.data.binding.forceResumeApproval.id);
   await page.click('[data-session-id=""] .session-main');
   await page.click('#apply');
   for (let i = 0; i < 100 && posts.length < 2; i++) await wait(10);
   assert.equal(posts.at(-1).sessionId, ''); assert.equal(posts.at(-1).forceResume, false);
+  assert.equal(posts.at(-1).resumeApprovalId, undefined);
   assert.deepEqual(errors, []);
 });
+
+for (const change of ['线路变更', '授权已消费']) {
+  test(`${change}时旧页面无法代为重新确认，刷新后需明确勾选`, browserOnly, async (t) => {
+    const id = 'conv-ui-stale-' + (change === '线路变更' ? 'route' : 'approval');
+    const initial = (await approvedSession(t, id)).data.binding;
+    const page = await consolePage(t, id);
+    await page.goto(base);
+    await page.waitForFunction(() => document.getElementById('mismatch').textContent.includes('已确认下一次'));
+    if (change === '线路变更') {
+      const original = fs.readFileSync(configPath, 'utf8');
+      t.after(() => fs.writeFileSync(configPath, original));
+      fs.writeFileSync(configPath, original.replace('example.invalid', 'another.invalid'));
+    } else {
+      writeState(s => { s.conversations[id].forceResumeApproval = null; });
+    }
+    const submit = async () => {
+      const reply = page.waitForResponse(r => r.url().endsWith('/api/bind'));
+      await page.click('#apply');
+      const result = await reply;
+      return { body: result.request().postDataJSON(), data: await result.json() };
+    };
+    const blocked = await submit();
+    assert.equal(blocked.body.forceResume, false);
+    assert.equal(blocked.body.resumeApprovalId, initial.forceResumeApproval.id);
+    assert.equal(blocked.data.blocked.code, change === '线路变更' ? 'MODEL_ROUTE_CHANGED' : 'RESUME_APPROVAL_CHANGED');
+    await page.waitForFunction(() => document.getElementById('notice').dataset.tone === 'error');
+    assert.equal((await api(statusQuery(id))).data.binding.revision, initial.revision);
+    assert.equal(await page.isVisible('#forceRow'), true);
+    assert.equal(await page.isChecked('#force'), false);
+    assert.equal(await page.isDisabled('#apply'), true);
+    assert.equal(await page.isChecked('[data-session-id="other"] input'), true);
+    assert.doesNotMatch(await page.textContent('#mismatch'), /已确认下一次/);
+    if (change === '线路变更') assert.match(await page.textContent('#mismatch'), /线路已变更.*another\.invalid/);
+    await page.check('#force');
+    const confirmed = await submit();
+    assert.equal(confirmed.body.forceResume, true);
+    assert.equal(confirmed.body.resumeApprovalId, undefined);
+    assert.equal(confirmed.data.ok, true, JSON.stringify(confirmed.data));
+    const next = confirmed.data.binding.forceResumeApproval;
+    assert.notEqual(next.id, initial.forceResumeApproval.id);
+    assert.equal(next.route, confirmed.body.modelRoute);
+    if (change === '线路变更') assert.notEqual(next.route, initial.route);
+  });
+}
 
 test('无效思考档位不误报且不随表单提交，拒绝会话不限制新会话', browserOnly, async (t) => {
   const page = await consolePage(t, 'ui-effort-reason');
@@ -1377,7 +1608,8 @@ test('无效思考档位不误报且不随表单提交，拒绝会话不限制�
   await second.locator('#effort label').filter({ hasText: 'high' }).last().click();
   assert.equal(await second.locator('#effort input:checked').inputValue(), 'xhigh');
   await second.check('#showAll'); await second.click('[data-session-id="other"] .session-main');
-  assert.equal(await second.isChecked('[data-session-id=""] input'), true);
+  assert.equal(await second.isChecked('[data-session-id="other"] input'), true);
+  assert.equal(await second.isDisabled('#apply'), true);
   assert.equal(await second.isEnabled('#effort input[value="high"]'), true);
   await second.check('#force');
   assert.equal(await second.isEnabled('#effort input[value="high"]'), true);
@@ -1524,7 +1756,7 @@ test('CLI 原地升级后重新获取档位能力，保留尚未应用的模型�
     for (const item of data.sessions)
       if (item.id === 'current') {
         item.sessionEffort = 'high';
-        item.lastModel = { known: false };
+        item.lastModel = { known: true, alias };
       }
     await route.fulfill({ response, json: data });
   });
@@ -1708,6 +1940,45 @@ test('协作记录长轮次保留中间问答，子任务在操作筛选里计�
   assert.equal(await box.getByText('检查通过').count(), 1);
 });
 
+async function focusOpenPatch(page, code) {
+  // Chrome 展开 details 动画期间可暂时拒绝聚焦。确保任务结束前确实已聚焦。
+  await page.waitForFunction((node) => {
+    node.focus({ preventScroll: true });
+    return node === document.activeElement;
+  }, await code.elementHandle());
+  return code.evaluate((node) => { node.scrollTop = 80; return node.scrollTop; });
+}
+
+test('补丁按需加载时，任务结束后同一路径从工作区转入本次任务仍保留焦点和滚动', browserOnly, async (t) => {
+  const page = await consolePage(t, 'lazy-focus');
+  const run = liveRun('lazy-task', 'conv-lazy-focus', { sessionId: 'current' });
+  const file = 'both.md';
+  let done = false;
+  await page.route('**/api/status?**', (route) => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model }, binding: { model, workspace: current, sessionId: 'current' },
+    activeRun: done ? null : run,
+    lastRun: done ? { ...run, status: 'done', finishedAt: Date.now(), git: { isRepo: true, changedFiles: [file] } } : null,
+  } }));
+  await page.route('**/api/diff?**', (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const runId = q.get('runId') || undefined;
+    const patch = Array.from({ length: 80 }, (_, i) => `+${runId ? '本次任务' : '工作区'} ${i}`).join('\n');
+    const item = q.get('file') === file ? { path: file, patch } : { path: file, status: 'M', lazy: true };
+    return route.fulfill({ json: { ok: true, runId, isRepo: true, files: [item] } });
+  });
+  await page.goto(base);
+  await page.click('#tab-diff');
+  await page.click('#diffFiles summary');
+  const code = page.locator('#diffFiles pre');
+  await code.getByText('+工作区 4', { exact: true }).waitFor();
+  const offset = await focusOpenPatch(page, code);
+  assert.ok(offset > 0);
+  done = true;
+  await code.getByText('+本次任务 4', { exact: true }).waitFor();
+  assert.equal(await code.evaluate((node) => node === document.activeElement), true);
+  assert.equal(await code.evaluate((node) => node.scrollTop), offset);
+});
+
 test('后台任务不抢标签页或输入焦点，状态卡区分本轮改动与工作区 Diff', browserOnly, async (t) => {
   const page = await consolePage(t, 'nonintrusive-task');
   await page.setViewportSize({ width: 320, height: 800 });
@@ -1742,8 +2013,7 @@ test('后台任务不抢标签页或输入焦点，状态卡区分本轮改动�
   const priorFile = page.locator('#diffFiles details').filter({ hasText: 'preexisting.md' });
   await priorFile.locator('summary').click();
   const code = priorFile.locator('pre');
-  await code.focus();
-  const patchOffset = await code.evaluate((node) => { node.scrollTop = 80; return node.scrollTop; });
+  const patchOffset = await focusOpenPatch(page, code);
   assert.ok(patchOffset > 0);
   activeRun = null;
   lastRun = { ...run, status: 'done', step: '已完成', finishedAt: Date.now(),
@@ -1761,7 +2031,7 @@ test('后台任务不抢标签页或输入焦点，状态卡区分本轮改动�
   assert.equal(await changes.locator('summary').textContent(), '本轮改动 2 个文件');
   await changes.locator('summary').click();
   assert.deepEqual(await changes.locator('li').allTextContents(), ['updated.md', 'nested/report.txt']);
-  assert.match(await changes.innerText(), /工作区 Diff 包含所有未提交改动/);
+  await page.waitForFunction(() => document.getElementById('runChanges').innerText.includes('工作区 Diff 包含所有未提交改动'));
   await changes.getByRole('button', { name: '查看工作区 Diff' }).click();
   assert.equal(await page.locator('#tab-diff').getAttribute('aria-selected'), 'true');
   await page.locator('#diffFiles').getByText('preexisting.md', { exact: true }).waitFor();

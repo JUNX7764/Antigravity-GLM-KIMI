@@ -20,7 +20,7 @@
  *      或显式配置的 KIMI_UPDATE_ARCHIVE_BASE / KIMI_UPDATE_API_BASE 同源地址（离线测试用）
  *   4. 有 sha256Url 时强制校验，不匹配立即中止
  *   5. 解压后校验 plugin.json 的 name === kimi-collaborator 且 version 与目标版本一致
- *   6. agy plugin validate --strict 通过后才安装；安装失败自动回滚旧插件
+ *   6. agy plugin validate --strict 通过后，在派活锁内复核任务并登记安装；安装失败自动回滚旧插件
  *
  * 环境变量：KIMI_PLUGIN_INSTALL_DIR（已安装目录）、KIMI_UPDATE_AGY_BIN（agy 可执行文件）、
  *          KIMI_COLLABORATOR_STATE_HOME（状态与日志目录）
@@ -36,7 +36,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { prepareInstall, verifyInstalled } from "../../../scripts/prepare-install.mjs";
 import { fileURLToPath } from "node:url";
-import { isPidAlive, isTable, paths, readJsonSafe, str, withFileLock } from "./kimi-lib.mjs";
+import { activeRuns, isPidAlive, isTable, paths, readJsonSafe, str, stripBom, withFileLock } from "./kimi-lib.mjs";
 import { checkForUpdate, clearUpdateCache, isVersionNewer, parseSemver, pluginRoot, readPluginManifest, updateConfig } from "./update-check.mjs";
 
 export const PLUGIN_NAME = "kimi-collaborator";
@@ -111,18 +111,20 @@ export function isUpdateRunning(state = readUpdateStatus()) {
  */
 export function collapseStaleStatus(stateHome = paths().stateHome) {
   const state = readUpdateStatus(stateHome);
-  if (state.status !== "running") return state;
-  if (Number.isInteger(state.pid) && state.pid > 0 && isPidAlive(state.pid)) return state;
-  return patchUpdateStatus(
-    {
+  if (state.status !== "running" || isUpdateRunning(state)) return state;
+  // 观察到旧进程退出后，可能已经有另一个面板启动新进程。复核后再写，避免撤掉新安装的互斥标记。
+  return withFileLock(updateStatusFile(stateHome) + ".lock", () => {
+    const current = readUpdateStatus(stateHome);
+    if (current.status !== "running" || isUpdateRunning(current)) return current;
+    return writeUpdateStatus({
+      ...current,
       status: "failed",
       stage: "failed",
       message: "升级进程已异常退出",
-      error: state.error || "升级进程已异常退出，未能完成升级",
+      error: current.error || "升级进程已异常退出，未能完成升级",
       finishedAt: Date.now(),
-    },
-    stateHome,
-  );
+    }, stateHome);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +225,18 @@ async function download(url, file, { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS 
   fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()));
 }
 
+function assertTasksIdle(file) {
+  let status;
+  try {
+    status = JSON.parse(stripBom(fs.readFileSync(file, "utf8")));
+    if (!isTable(status) || (status.runs != null && !isTable(status.runs))) throw new Error("任务状态格式无效");
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw new Error(`无法确认当前 Kimi 任务状态，请检查 ${file} 后重试`);
+  }
+  if (activeRuns(status).length) throw new Error("当前有 Kimi 任务正在运行，请等待完成或停止后再升级");
+}
+
 /**
  * 执行一次完整升级。
  * options: { targetVersion, downloadUrl, sha256Url, env, stateHome, fetchImpl, pluginRoot }
@@ -230,7 +244,9 @@ async function download(url, file, { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS 
  */
 export async function runUpdate(options = {}) {
   const env = options.env || process.env;
-  const stateHome = options.stateHome || paths().stateHome;
+  const stateHome = options.stateHome || str(env.KIMI_COLLABORATOR_STATE_HOME).trim() || paths().stateHome;
+  const taskStatus = path.join(stateHome, path.basename(paths().status));
+  const taskLock = path.join(stateHome, path.basename(paths().statusLock));
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const root = options.pluginRoot || pluginRoot();
   const installDir = str(env.KIMI_PLUGIN_INSTALL_DIR) || DEFAULT_INSTALL_DIR;
@@ -308,6 +324,7 @@ export async function runUpdate(options = {}) {
     if (!isAllowedUpdateUrl(downloadUrl, env)) throw new Error(`下载地址不在允许的域名白名单内：${downloadUrl}`);
     if (sha256Url && !isAllowedUpdateUrl(sha256Url, env)) throw new Error(`校验文件地址不在允许的域名白名单内：${sha256Url}`);
 
+    assertTasksIdle(taskStatus);
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kimi-collaborator-update-"));
     const archivePath = path.join(tmpRoot, "plugin.tar.gz");
     const extractDir = path.join(tmpRoot, "extract");
@@ -341,7 +358,12 @@ export async function runUpdate(options = {}) {
     prepareInstall(pluginDir, preparedDir, installDir);
     runCommand(agyBin, ["plugin", "validate", "--strict", preparedDir], { log, env });
 
-    setStage("installing", "正在安装并启用插件…");
+    // 下载和校验期间允许派活。与 run 的 starting 登记共用短锁，先登记的一方优先。
+    // 备份、安装和回滚在锁外运行，存活进程的 installing 状态一直保留到成功或失败收口。
+    withFileLock(taskLock, () => {
+      assertTasksIdle(taskStatus);
+      setStage("installing", "正在安装并启用插件…");
+    });
     if (hadInstallDir) {
       const dest = path.join(tmpRoot, "backup");
       fs.cpSync(installDir, dest, { recursive: true, verbatimSymlinks: true });
@@ -426,7 +448,12 @@ if (isDirectRun) {
       const message = error instanceof Error ? error.message : String(error);
       process.stderr.write(`${message}\n`);
       try {
-        patchUpdateStatus({ status: "failed", stage: "failed", message: "升级失败", error: message, finishedAt: Date.now() });
+        // 无参数 CLI 在获取版本时就可能失败，不能覆盖另一个进程的安装状态。
+        withFileLock(updateStatusFile() + ".lock", () => {
+          const current = readUpdateStatus();
+          if (current.pid !== process.pid && isUpdateRunning(current)) return;
+          patchUpdateStatus({ status: "failed", stage: "failed", message: "升级失败", error: message, finishedAt: Date.now() });
+        });
       } catch {
         // 状态都写不进去时只留 stderr
       }

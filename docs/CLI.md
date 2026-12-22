@@ -9,13 +9,15 @@
 **按 CLI 能力适配**。派活脚本会探测当前 Kimi CLI 的 `-p` 非交互模式是否接受 `--yolo` / `--auto`：
 
 - 支持时，控制台显示权限选择器，`yolo` 和 `auto` 都能选。
-- 不支持时，控制台隐藏权限选择器，一律按 `auto` 运行。旧的项目记忆里没显式指定权限的 `yolo` 会迁移成 `auto` 并给出提示；显式传 `--permission yolo` 仍会被拦截，需要先征得用户同意，再加 `--allow-auto` 重跑，或用 `bind --permission auto` 让该项目记住。
+- 不支持时，控制台隐藏选择器。当前对话、目标项目或命令行指定的 `yolo` 会拦截派活。征得用户同意后可在 `run` 上加 `--allow-auto`，仅对本次生效。长期改用 `auto` 请在控制台核对会话并确认保存。
 
 **思考档位**。模型在 `config.toml` 中声明 `support_efforts` 后，控制台会列出可选档位。已开启思考时，Kimi CLI 2.9.0 及以上可使用任务独立设置。插件优先使用可用的 CLI 参数或环境变量。对忽略这些参数的 OpenAI 兼容线路（如 Kimi CLI 2.10.0 下的本地 Qwen），新会话使用独立配置，全局配置保持不变。CLI 更新后会自动重新检测。
 
 **历史会话换档**。如果 CLI 会沿用原档位，控制台让你选择继续原会话，或用新档位新开会话。点击「应用配置并同步」后才保存选择，原会话保留。命令行使用 `--effort default` 清除记住的档位并沿用原设置，或在派活时用 `--new-session --effort xhigh` 新开会话（以模型声明的档位为准）。继承的设置无法应用时会提示。明确指定的有效档位无法独立应用时，脚本会在派活前拦截。
 
-**停止任务**。终端执行 `stop` 须指定工作区、对话 ID、任务 ID 中至少一项，同时提供多个条件时须全部匹配。只有单独执行 `stop --all` 才会停止所有受管任务。面板只停止所选任务。
+**停止任务**。终端执行 `stop` 须指定工作区、对话 ID、任务 ID 中至少一项，同时提供多个条件时须全部匹配。只有单独执行 `stop --all` 才会停止所有受管任务。面板只停止所选任务。进程归属或退出结果无法确认时返回 `STOP_UNCONFIRMED`，请查询状态后再决定是否重试。停止过程中仍可查询其他任务。
+
+**绑定与续聊**。派活前复核目录、模型线路、权限和续聊授权。线路变更或老绑定缺少线路信息时需要重新核对并应用配置。控制台保留搜索前的选择，选择不兼容的历史时需要明确新开或强制续聊。强制续聊确认只对同一对话、目录、会话和目标线路下一次成功启动有效。重新同步配置不会续签。安装或回滚期间暂停派活。
 
 ## 命令行参考
 
@@ -23,7 +25,7 @@
 
 ```sh
 node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<对话ID>" "/绝对路径/工作区" \
-  --model "kimi-code/k3.1-pro" --permission auto
+  --model "kimi-code/k3.1-pro"
 
 node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "conv-<对话ID>" \
   --prompt "只读检查 README 的安装说明是否完整"
@@ -86,4 +88,11 @@ KIMI_CONSOLE_STANDALONE=1 PORT=18766 node sidecars/kimi-console/server.mjs
 node --test tests/*.test.mjs
 ```
 
-浏览器回归用例需要同时设置 `PLAYWRIGHT_CORE` 和 `CHROME_PATH`，没设置时自动跳过。
+普通命令未设置浏览器环境时会跳过浏览器用例。完整验收请把下面的路径换成本机实际路径再执行。
+
+```sh
+PLAYWRIGHT_CORE="/absolute/path/to/playwright-core/index.mjs" \
+CHROME_PATH="/absolute/path/to/Chrome" bash scripts/test-full.sh
+```
+
+完整验收要求全部通过且零跳过。GitHub Actions 在拉取请求、推送到 main 或手动触发时，用独立安装的 Chromium 运行同一命令。

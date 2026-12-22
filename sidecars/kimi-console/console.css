@@ -1220,6 +1220,11 @@
     color: var(--c-warn);
   }
 
+  #mismatch,
+  #sessionDirHint {
+    overflow-wrap: anywhere;
+  }
+
   .banner {
     display: grid;
     gap: var(--s-2);

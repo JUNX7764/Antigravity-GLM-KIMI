@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
@@ -30,10 +31,18 @@ function convId(p) {
   if (!id) throw new Error('缺少当前对话 ID');
   return id;
 }
-function runCommand(args) {
-  const result = spawnSync(process.execPath, [runner, ...args], { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+const execFileAsync = promisify(execFile);
+async function runCommand(args) {
+  // Nonzero exits also carry structured results, including partial stop failures.
+  let result;
+  try {
+    result = await execFileAsync(process.execPath, [runner, ...args], { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+  } catch (error) {
+    if (error.killed || !error.stdout) throw new Error('未能确认停止结果，请刷新任务状态后重试。');
+    result = error;
+  }
   let data;
-  try { data = JSON.parse(result.stdout); } catch { throw new Error(result.error?.message || result.stderr || '派活脚本未返回有效结果'); }
+  try { data = JSON.parse(result.stdout); } catch { throw new Error(result.stderr || '派活脚本未返回有效结果'); }
   if (!data.ok) {
     const details = data.blocked || (typeof data.error === 'object' && data.error);
     const message = [details?.message, details?.hint].filter((s) => typeof s === 'string' && s.trim()).join('；') || (typeof data.message === 'string' && data.message) || (typeof data.error === 'string' && data.error) || '操作失败';
@@ -57,7 +66,7 @@ async function options() {
   const c = config();
   const caps = await detectEffortSupport(capabilities(lib.readStatus()), c.models);
   const models = c.models.map(model => ({
-    ...model, effortMode: effortMode(model, caps), resumeEffortMode: effortMode(model, caps, true),
+    ...model, route: lib.modelRoute(model), effortMode: effortMode(model, caps), resumeEffortMode: effortMode(model, caps, true),
     effortUnavailableReason: lib.effortIsolationReason({ config: c, version: caps.kimiVersion, effortFlag: caps.effortFlag }),
   }));
   const groups = Object.values(models.reduce((out, model) => {
@@ -154,7 +163,7 @@ function resume(p) {
 }
 function bind(p) { return history('bind', p); }
 function handoff(p) { return history('handoff', p); }
-function stop(p) {
+async function stop(p) {
   const dir = effectiveWorkspace(p), id = String(p.runId || ''), wanted = requestedConvId(p);
   const candidates = lib.activeRuns(lib.readStatus()).filter((r) => lib.sameDir(r.workspace, dir)).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   if (id) {
@@ -225,7 +234,7 @@ async function updateStart(p) {
   // 在线检查期间可能又开始了任务或升级。多个面板共用同一把短锁，只启动一次。
   assertNoRunningTasks();
   return lib.withFileLock(updatePlugin.updateStatusFile() + '.lock', () => {
-    const latest = updatePlugin.collapseStaleStatus();
+    const latest = updatePlugin.readUpdateStatus();
     if (updatePlugin.isUpdateRunning(latest)) return { ok: true, alreadyRunning: true, state: latest };
     const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', env: process.env });
     child.once('error', (error) => console.error('[kimi-console] 升级进程启动失败', error.message));

@@ -26,7 +26,7 @@ test('安装入口为实际路径生成命令，隔离源码并验证真正安�
     for (const name of fs.readdirSync(root)) {
       if (!['.git', '.tmp', 'node_modules'].includes(name)) fs.cpSync(path.join(root, name), path.join(source, name), { recursive: true, filter: (p) => !['.git', '.tmp', 'node_modules'].includes(path.basename(p)) });
     }
-    for (const name of ['.git', '.tmp', 'node_modules', 'sidecars/kimi-console/node_modules']) {
+    for (const name of ['.git', '.github', '.tmp', 'node_modules', 'sidecars/kimi-console/node_modules']) {
       fs.mkdirSync(path.join(source, name), { recursive: true });
       fs.writeFileSync(path.join(source, name, 'sentinel'), 'never install');
     }
@@ -46,7 +46,7 @@ test('安装入口为实际路径生成命令，隔离源码并验证真正安�
     // The path includes a backtick, so the generated Markdown needs exactly a double-backtick code span.
     assert.ok(installedRule.includes(`读取 \`\`${path.join(dest, 'skills/kimi/SKILL.md')}\`\` 执行`));
     assert.ok(!installedRule.includes('插件目录中的 `skills/kimi/SKILL.md`'));
-    for (const name of ['.git', '.tmp', 'node_modules', 'sidecars/kimi-console/node_modules']) assert.equal(fs.existsSync(path.join(dest, name)), false, name);
+    for (const name of ['.git', '.github', '.tmp', 'node_modules', 'sidecars/kimi-console/node_modules']) assert.equal(fs.existsSync(path.join(dest, name)), false, name);
     const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
     assert.deepEqual(calls.map((a) => a.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin validate', 'plugin enable']);
     assert.equal(calls[0][3], calls[1][2]);

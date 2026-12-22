@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const omitted = new Set(['.git', '.tmp', 'node_modules', '.venv', '__pycache__']);
+const omitted = new Set(['.git', '.github', '.tmp', 'node_modules', '.venv', '__pycache__']);
 const docs = ['skills/kimi/SKILL.md', 'rules/AGENTS.md'];
 export const defaultInstallDir = () => path.join(os.homedir(), '.gemini/config/plugins/kimi-collaborator');
 export const shellQuote = (value) => `'${value.replace(/'/g, "'\\''")}'`;

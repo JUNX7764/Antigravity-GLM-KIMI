@@ -1,0 +1,32 @@
+name: Plugin regression
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install isolated browser test tools
+        run: |
+          tools="$RUNNER_TEMP/kimi-browser"
+          npm install --prefix "$tools" --no-save --no-audit --no-fund playwright-core@1.60.0
+          core="$tools/node_modules/playwright-core"
+          node "$core/cli.js" install --with-deps chromium
+          echo "PLAYWRIGHT_CORE=$core/index.mjs" >> "$GITHUB_ENV"
+          echo "CHROME_PATH=$(node -p 'require(process.argv[1]).chromium.executablePath()' "$core")" >> "$GITHUB_ENV"
+      - name: Run all tests with Chromium and reject skips
+        run: bash scripts/test-full.sh

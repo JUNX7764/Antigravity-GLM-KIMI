@@ -21,16 +21,16 @@ description: >-
 
 ```bash
 # 新开独立会话（--model / --permission 省略时沿用该项目上次的记忆，新项目为 k3.1-pro + auto）
-node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto
+node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro"
 
 # 接续某条 Kimi 历史会话（会做模型一致性校验，不一致时默认按新开会话处理并在 notices 里说明）
-node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --permission auto --session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<当前对话ID>" "/absolute/path/to/workspace" --model "kimi-code/k3.1-pro" --session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 # 导入历史进度（只读 wire.jsonl，不调用模型、不耗额度）
 node skills/kimi/scripts/run-kimi.mjs show-session "session_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" --turns 4
 ```
 
-- `bind` 返回的 `warnings` 会说明旧权限记忆的迁移，或显式绑定的 yolo 与当前 CLI 不兼容。
+- 只在用户明确选择权限时传 `--permission`。表单未指定时沿用当前项目设置。`bind` 的 `warnings` 会提示 yolo 与当前 CLI 是否兼容。
 - **思考档位（可选）**。模型声明了 `support_efforts` 时，可加 `--effort <值>`（如 `low`、`high`、`xhigh`）。以 `bind` 返回的 `effort` 和 `warnings` 为准。插件会在 CLI 更新后重新检测，按能力选择原生参数、子进程环境变量或新会话的独立配置。全局 `config.toml` 保持原样。仅在用户明确选择新开会话时，才可为换档使用 `run --new-session --effort <值>`。
 - 查看可用模型：`node skills/kimi/scripts/kimi-lib.mjs models`（动态读取 `~/.kimi-code/config.toml`，标注云端/本地与上下文大小）。
 
@@ -83,9 +83,9 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 - 脚本会阻塞到 Kimi 结束并输出一个 JSON（stdout），长任务可让 `run_command` 在 10 秒后转后台、完成时通知；`toolSummary` 用简短中文（如「交由 Kimi 执行」「导入 Kimi 历史」「同步 Kimi 控制台」）。
 - **原位续聊**：不带 `--session` 时自动沿用对话绑定的会话；Kimi 自带完整历史，无需重复铺垫背景。
 - **防串台**：目标模型与会话上次使用的模型不一致（尤其云端与本地之间切换）时，脚本会自动新开会话并在 `run.notices` 里提示；只有用户明确要求“强制续聊”才加 `--force-resume`。绑定时的强制续聊仅对同一对话、工作区、会话和目标模型的下一次匹配派活生效；派活前被拦截不消费该授权。
-- 中途需要停止：`node skills/kimi/scripts/run-kimi.mjs stop --workspace "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --run-id "<任务ID>"`（先 SIGTERM，3 秒未退出再 SIGKILL。任务 ID 从当前对话的 `status` 结果获取；多个范围取交集。全部停止需单独使用 `node skills/kimi/scripts/run-kimi.mjs stop --all`，不能与其他范围并用）。
+- 中途需要停止：`node skills/kimi/scripts/run-kimi.mjs stop --workspace "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>" --run-id "<任务ID>"`（先核实进程归属，再发 SIGTERM。3 秒未退出时再次核实后才发 SIGKILL。返回 `STOP_UNCONFIRMED` 时查询状态并按需重试，不要宣称已停止。任务 ID 从当前对话的 `status` 结果获取；多个范围取交集。全部停止需单独使用 `node skills/kimi/scripts/run-kimi.mjs stop --all`，不能与其他范围并用）。
 - 查看运行状态：`node skills/kimi/scripts/run-kimi.mjs status "/absolute/path/to/workspace" --conv-id "conv-<当前对话ID>"`，返回对话绑定、项目记忆、运行中任务的当前步骤与已耗时。
-- **等待被取消不丢任务**：`run` 的输出走日志文件，Kimi 在独立进程组里运行。即使 Antigravity 取消了这次等待（命令被结束），Kimi 仍会继续跑完；之后用 `status` 查看进度、`stop` 中断。Kimi 自行跑完后，下一次 `status` / `run` / `stop` 调用会按日志把结果补采为 `done`。
+- **等待被取消不丢任务**：`run` 的输出走日志文件，Kimi 在独立进程组里运行。即使 Antigravity 取消了这次等待（命令被结束），Kimi 仍会继续跑完；之后用 `status` 查看进度、`stop` 中断。Kimi 自行跑完后，下一次 `status` / `run` / `stop` 调用会结合日志和已送达的信号补采实际结果。
 - 不想沿用对话绑定的会话时加 `--new-session`，本次新开一条会话（跑完后对话绑定随之更新）。
 
 ### 时限与中断
@@ -108,7 +108,11 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 | `MODEL_NOT_FOUND` | alias 不在 `config.toml` | 按 `hint` 里的可用模型更正。 |
 | `KIMI_NOT_FOUND` | 找不到 `kimi` 可执行文件 | 先安装 Kimi Code CLI（或用环境变量 `KIMI_BIN` 指定路径），再运行 `doctor.sh` 体检；本次由 Antigravity 自行完成。 |
 | `KIMI_CONFIG_INVALID` | `config.toml` 缺失或有语法错误 | 缺失：先安装并登录 Kimi Code CLI；语法错误：按 `message` 里的行列位置修正，或运行 `kimi doctor config`。 |
-| `PERMISSION_UNSUPPORTED` | 当前 Kimi CLI 的 `-p` 非交互模式不支持 `--yolo` | **先向用户说明并征得同意**（auto 表示 Kimi 全自动执行、不拦截高危动作）。同意后执行 `bind --conv-id … --permission auto` 让该项目记住，再重新派活（或本次加 `--allow-auto` 仅本次生效）；不同意则由 Antigravity 自己完成。 |
+| `PERMISSION_UNSUPPORTED` | 当前 Kimi CLI 的 `-p` 非交互模式不支持 `--yolo` | **先向用户说明并征得同意**（auto 表示 Kimi 全自动执行、不拦截高危动作）。同意后加 `--allow-auto`，仅本次生效。长期改用 auto 时，在控制台核对原会话并确认保存。不同意则不派活。 |
+| `BINDING_WORKSPACE_MISMATCH` / `BINDING_MODEL_MISMATCH` | 目录或模型与绑定不符 | 核对原目录和模型。需要切换时在控制台重新绑定。 |
+| `BINDING_CHANGED` / `MODEL_ROUTE_CHANGED` / `PERMISSION_CHANGED` / `CLI_CHANGED` | 绑定、线路、权限或 CLI 已变化，或缺少旧线路信息 | 刷新并重新核对设置。禁止擅自切换模型、权限或目标项目。 |
+| `SESSION_CHANGED` / `SESSION_MODEL_MISMATCH` | 历史有更新，或与目标模型不匹配 | 刷新并核对最新历史。由用户决定新开或继续。 |
+| `UPDATE_IN_PROGRESS` / `CLAIM_CHANGED` | 升级中或任务登记已变化 | 等待升级结束，核对任务状态后再派活。 |
 | `CONCURRENT_KIMI` | 同一工作区已有 Kimi 进程在运行 | 告知用户占用的进程（`details.conflicts`），请其等待结束或用 `stop` 中断；除非用户明确要求并行，不要加 `--allow-concurrent`。 |
 | `EFFORT_ISOLATION_UNSUPPORTED` | 当前环境或历史会话无法单独应用所选档位 | 说明原因。历史会话固定档位时，让用户选择用 `--effort default` 续聊，或新开会话使用所选档位。 |
 | `EFFORT_CONFIG_FAILED` | 无法创建任务独立配置 | 检查模型声明和 Kimi 目录权限。不要改写全局配置或自行改档。 |
@@ -116,7 +120,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 | `SESSION_NOT_FOUND` / `SESSION_WORKDIR_MISMATCH` | 会话不存在，或不属于目标工作区 | 核对会话 ID 和绑定目录。确认新开会话时，派活加 `--new-session`。 |
 | `PROMPT_TOO_LONG` | 指令超过 512KB | 把长内容写入工作区文件，在指令中引用。 |
 
-`run.intercepted = true` 表示有工具调用被权限策略拦截（详见 `run.interceptions` 与 `run.warnings`）：告知用户被拦的动作，由用户决定切 `--permission auto` 重试，还是由 Antigravity 接管。
+`run.intercepted = true` 表示有工具调用被权限策略拦截（详见 `run.interceptions` 与 `run.warnings`）：告知用户被拦的动作，由用户决定在控制台切换权限后重试，还是由 Antigravity 接管。
 
 ---
 
@@ -134,7 +138,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/absolute/path/to/workspace" --conv-i
 
 ## 权限与安全
 
-- **默认 `auto`**（全自动，不拦截高危动作）。CLI 的 `-p` 模式不支持 `--yolo` 时，控制台隐藏权限选择器；未显式指定权限的旧 yolo 项目或对话记忆会迁移为 auto 并提示。显式传 `--permission yolo` 仍会被拦截，须征得同意后加 `--allow-auto`；支持权限参数的 CLI 会显示选择器。切换档位也可使用 `bind --permission auto|yolo`。
+- **默认 `auto`**（全自动，不拦截高危动作）。CLI 的 `-p` 模式不支持 `--yolo` 时，保留旧项目或对话记忆中的 yolo。无论继承还是显式请求，均先拦截，须征得同意后才能加 `--allow-auto`。
 - **并发拦截**：派活前检测同一工作区（含上下级目录）是否已有 Kimi 进程，命中即拒绝，避免两个 Agent 互相覆盖改动。
 - **Git 基线**：派活前记录 `git status --short`，结束后对比得出本次改动的文件清单；本来就有未提交改动的文件若被再次修改，也能识别出来。
 - **项目记忆**：按工作区自动记住上次使用的模型、权限档位与思考档位（代码仓库用云端编码模型、写作目录用本地模型互不干扰）。

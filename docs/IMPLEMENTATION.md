@@ -53,6 +53,8 @@ skills/kimi/scripts/
   kimi-lib.mjs                   公共库
   effort.mjs                     档位能力探测、会话判断与任务配置隔离
   run-kimi.mjs                   派活脚本：run / status / stop / bind / show-session
+  run-patches.mjs                工作区文件快照与改动摘要
+  task-events.mjs                任务事件、后台命令状态与活动摘要
   update-check.mjs               版本检查
   update-plugin.mjs              就地升级
   telemetry-hook.mjs             任务完成播报钩子
@@ -61,10 +63,14 @@ sidecars/kimi-console/
   server.mjs                     HTTP 服务与 /api/* 路由
   history-worker.mjs             历史查询、预览、绑定、交接
   index.html / console.css / console.js   前端三件套，由 server 内联成单页
+  activity.mjs                   任务活动与会话进度
+  diff.mjs                       文件差异与按需加载
   handoff.mjs                    「仅用 Antigravity」交接文本
 scripts/doctor.sh                只读体检
 scripts/install.sh               准备 → 严格校验 → 安装 → 核对并复验 → 启用
 scripts/prepare-install.mjs      生成本机命令路径并核对安装文件
+scripts/test-full.sh             全量回归，检查测试结果无跳过
+.github/workflows/regression.yml 自动运行完整 Chromium 回归
 tests/                           node --test 回归测试
 ```
 
@@ -168,15 +174,16 @@ kimi [-S <sessionId>] -m <alias> [--yolo|--auto] -p "<prompt>" --output-format s
 几个关键实现细节：
 
 - **永远显式传 `-m`**：不依赖本机的 `default_model`。
-- **权限适配**：启动前实测当前 CLI 的 `-p` 模式是否接受 `--yolo`/`--auto`（Kimi CLI 2.9.0 不支持 `--yolo`）。不支持时，控制台隐藏权限选择器，一律按 `auto`。显式要求 `yolo` 会被 `PERMISSION_UNSUPPORTED` 拦住，要先征得用户同意，再加 `--allow-auto`。
+- **权限适配**：启动前实测当前 CLI 的 `-p` 模式是否接受 `--yolo`/`--auto`（Kimi CLI 2.9.0 不支持 `--yolo`）。不支持时保留已选或继承的 `yolo`，按此档位派活返回 `PERMISSION_UNSUPPORTED`。经用户同意后可加 `--allow-auto`，仅本次生效。跨项目切换时隐藏的权限控件不能覆盖目标项目设置。
 - **输出写文件而不是管道**：Kimi 用 `detached: true` 在独立进程组里跑，stdout/stderr 直接写日志文件。监督脚本被杀（比如 AGY 取消了等待）时，Kimi 仍会跑完。之后下一次 `status`/`run`/`stop` 调用会按日志把结果补采为 `done`。
 - **思考档位**按显式参数、绑定、项目记忆的顺序选择。`--effort default` 清除已记住的档位。无法应用的继承值会被忽略并提示。显式选择的有效档位无法应用时会触发 `EFFORT_ISOLATION_UNSUPPORTED`。
 - **能力检测**按 CLI 可执行文件签名缓存，文件更换后重新检测。先检查原生档位参数能否通过 `-p` 校验。对声明档位的 OpenAI 兼容线路，插件在临时目录启动独立 CLI，用虚拟模型和本机回环接口检查实际请求中的档位。新会话能传递档位时，再用模拟回复验证续聊是否也能换档。检测不使用用户的模型服务。控制台刷新能力时会保留未提交的选择。
 - **任务配置**优先采用可用的原生参数或子进程变量 `KIMI_MODEL_THINKING_EFFORT`，清除父进程遗留的同名变量。需要独立配置的新会话使用私有的 `KIMI_CODE_HOME`，仅在配置副本中设置 `thinking.effort` 和目标模型已有的 `default_effort`。目录权限为 `0700`，配置为 `0600`，会话和锁仍指向原目录。任务结束后清空副本并将临时目录移入废纸篓。异常中断后，后续操作会核对进程和文件身份再回收。独立配置创建失败时返回 `EFFORT_CONFIG_FAILED`，不会改写全局配置。
 - **历史会话**从 `profile.bind` 和后续 `config.update` 读取原档位。若 CLI 会沿用会话记录，选到不同档位或缺少原记录时必须明确选择沿用原设置或新开会话。控制台选择新会话只改草稿。命令行使用 `run --new-session --effort <档位>`。
-- **跨模型续聊**默认新开会话。`bind --force-resume` 在模型不同或来源无法确认时保存一次确认，限定对话、工作区、会话和目标模型线路。记录模型别名、提供商、模型 ID、端点等字段组合的摘要，避免同名模型换端点后沿用旧授权。下一次匹配的派活在锁内复核，成功创建子进程才消费确认。启动前被拦截可重试，重新绑定或解除绑定会使原确认失效。`run --force-resume` 仍可单次明确指定。
+- **启动前核验**。登记和启动时在任务状态锁内复核对话修订号、权限与安装状态。启动前再次核对全局及任务配置的目标线路、CLI 签名和续聊记录的文件标识。绑定缺少线路信息时提示重新应用。核验失败时清除临时占位，保留原绑定。
+- **跨模型续聊**。控制台保留已选历史，要求明确选择新开或强制续聊。直接用命令行绑定不兼容的历史时默认新开并提示。`bind --force-resume` 在模型不同或来源无法确认时保存一次确认，限定对话、工作区、会话和目标模型线路。记录模型别名、提供商、模型 ID、端点等字段组合的摘要，避免同名模型换端点后沿用旧授权。下一次匹配的派活在锁内复核，成功创建子进程才消费确认。启动前被拦截可重试，控制台原位同步只能引用尚未消费的原确认，切换目标或解除绑定会使其失效。`run --force-resume` 仍可单次明确指定。
 - **并发双重检测**：派活前用进程扫描检测一次，登记任务时在文件锁内再核对一次，避免两个派活同时通过。
-- **中断与超时**。`stop` 至少需要一个有效范围，多个范围取交集，`--all` 须单独使用。先发 SIGTERM，3 秒未退出再发 SIGKILL。默认总时限 2 小时，无进展时限 20 分钟。心跳不算进展。到点后锁内复查延期，再按同样路径停止，记录 `timeoutReason`。监督进程取消后计时器失效，完成补采时只恢复修订号仍匹配的绑定。
+- **中断与超时**。`stop` 至少需要一个有效范围，多个范围取交集，`--all` 须单独使用。核对进程归属后发 SIGTERM，3 秒未退出时重新核验，通过后才发 SIGKILL，再等待最多 1.5 秒。无法确认返回 `STOP_UNCONFIRMED`，保留重试和超时保护。进程已退出但仍在整理结果时返回 `pending`。默认总时限 2 小时，无进展时限 20 分钟。心跳不算进展。到点后锁内复查延期，再按同样路径停止，记录 `timeoutReason`。监督进程取消后计时器失效，完成补采时只恢复修订号仍匹配的绑定。
 - **进度解读**：`applyStreamEvent` 把 Kimi 的 stream-json 事件转成步骤、工具调用数、最终回复、被权限策略拦截的记录和 API 错误。
 
 退出码：`0` 成功，`1` Kimi 运行失败/中断/超时，`2` 参数错误，`3` 派活前被拦截，`4` 内部错误。stdout 恒为一个 JSON。
@@ -230,7 +237,7 @@ API 路由：
 
 前端轮询 `/api/status` 时始终传入宿主目录。服务端优先采用本对话已绑定的工作区，并分别返回 `hostWorkspace` 和 `workspace`。任务、历史、停止和 Diff 跟随生效目录。尚未提交的历史选择只影响下一次绑定或交接的目标。解除绑定后恢复宿主目录。
 
-`history-worker.mjs` 在工作线程中处理列表、预览、绑定、交接和 Git Diff，读取历史期间仍可查询任务状态。控制台每页取 30 条，优先保留已选会话。列表快照最多复用 30 秒，索引变化或手动刷新会重新读取。最近使用的 512 条摘要和模型信息按会话文件与配置文件签名失效。绑定和停止复用 `run-kimi.mjs` 的命令行实现。
+`history-worker.mjs` 在工作线程中处理列表、预览、绑定、交接和 Git Diff，读取历史期间仍可查询任务状态。控制台每页取 30 条，优先保留已选会话。列表快照最多复用 30 秒，索引变化或手动刷新会重新读取。最近使用的 512 条摘要和模型信息按会话文件与配置文件签名失效。绑定和停止复用 `run-kimi.mjs` 的命令行实现。停止使用异步子进程，等待期间仍可查询状态。搜索只过滤可见列表，原选择不变，交接沿用选定的会话。
 
 协作记录通过 `activity.mjs` 读取主 Agent 的 `wire.jsonl`。工作线程按 `turn.prompt` 建立字节偏移索引，最多缓存 4 个会话的轮次信息。省略 `turnId` 时读取最新一轮，指定时只读所选区间。最新一轮随运行状态轮询，文件和任务均未变化时返回 `unchanged`。当前任务还没有会话文件时，临时显示带提示的日志摘要。
 
@@ -273,18 +280,21 @@ flowchart TD
     F --> G[有 SHA256 文件则强制校验]
     G --> H[解压，校验 plugin.json 名称与版本一致]
     H --> I[生成本机安装副本并严格校验]
-    I --> J[备份旧插件目录]
+    I --> M{持任务状态锁复核无活动任务?}
+    M -->|否| X3[终止升级并提示稍后重试]
+    M -->|是| N[标记 installing]
+    N --> J[备份旧插件目录]
     J --> K[安装、逐文件核对、严格复验并启用]
     K --> L[清缓存，状态 done]
     K -. 失败 .-> R[回滚旧插件，状态 failed]
 ```
 
-前端轮询 `/api/update/status`，在启用完成后显示成功。备份中断时保留原安装目录。回滚失败时保留旧插件备份，并在错误消息中显示恢复路径。
+下载时可启动任务。升级进程进入安装阶段前复核活动任务，安装和回滚完成前拦截新派活。前端轮询 `/api/update/status`，在启用完成后显示成功。备份中断时保留原安装目录。回滚失败时保留旧插件备份，并在错误消息中显示恢复路径。
 
 ## 6. 安装与体检
 
 - `scripts/doctor.sh`：只读，不安装不改配置。检查脚本语法、Node 版本、`kimi` 与 `agy` 是否在 PATH、`kimi doctor config`、`config.toml` 模型、本地端点（默认 `http://127.0.0.1:8001/v1/models`，可用 `KIMI_LOCAL_ENDPOINT` 改）。有 FAIL 退出码为 1。
-- `scripts/install.sh` 与新版升级器共用 `prepare-install.mjs`。在临时副本中为规则和技能生成本机绝对路径，排除 `.git`、`.tmp` 和依赖目录。先运行 `agy plugin validate --strict`，安装后比对清单和文件内容，再复验并启用。源码和下载归档保持原样。
+- `scripts/install.sh` 与新版升级器共用 `prepare-install.mjs`。在临时副本中为规则和技能生成本机绝对路径，排除 `.git`、`.github`、`.tmp` 和依赖目录。先运行 `agy plugin validate --strict`，安装后比对清单和文件内容，再复验并启用。源码和下载归档保持原样。
 - 体检使用 `agy plugin list --json` 核对安装状态，无法解析清单时提示无法确认。
 
 ## 7. 安全与可靠性设计汇总
@@ -292,7 +302,7 @@ flowchart TD
 | 关注点 | 做法 |
 | --- | --- |
 | 两个 Agent 改同一目录 | 并发检测（含上下级目录）加锁内二次核对 |
-| 会话串台 | 模型一致性校验，不一致自动新开会话 |
+| 会话串台 | 核对目录、模型和目标线路。控制台要求明确选择，跨模型确认限一次使用 |
 | 等待被取消 | Kimi 独立进程组、日志落文件、事后补采 |
 | 状态文件损坏 | 临时文件加 rename 原子写，文件锁，权限 0600 |
 | 不同项目争用档位配置 | 全局 `config.toml` 只读，单独向每个任务传递档位 |
@@ -313,15 +323,16 @@ flowchart TD
 
 ## 9. 测试
 
-运行 `node --test tests/*.test.mjs`。
+运行 `node --test tests/*.test.mjs` 可检查非浏览器路径。完整验收按 [CLI 手册](CLI.md) 设置浏览器路径后运行 `bash scripts/test-full.sh`，零跳过才算通过。
 
 | 文件 | 覆盖 |
 | --- | --- |
 | `kimi-lib.test.mjs` | TOML 解析、状态文件、会话读取、档位校验 |
 | `kimi-run.test.mjs` | 派活、并行档位、单次续聊确认、停止范围、退出码 |
+| `kimi-stop.test.mjs` | 停止失败与重试、超时保护、异步查询、慢退出 |
 | `kimi-console.test.mjs` | 侧车 API、跨目录绑定、分页缓存、Diff、浏览器交互 |
 | `kimi-install.test.mjs` | 本机路径渲染、安装副本和文件一致性校验 |
-| `kimi-update.test.mjs` | 版本比较、白名单、校验、回滚 |
+| `kimi-update.test.mjs` | 版本比较、白名单、校验、回滚、升级和派活互斥 |
 
 ## 10. 调试环境变量
 

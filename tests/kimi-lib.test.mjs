@@ -303,6 +303,13 @@ function seedRun(overrides = {}) {
   return status.runs[runId];
 }
 
+test('补采时保留已记录的错误与实际送达的超时信号', () => {
+  const run = { workspace: temp, stopSignaledAt: Date.now() };
+  assert.equal(lib.finalizeOrphan({ ...run, cliErrorLine: 'error: offline' }).status, 'failed');
+  assert.equal(lib.finalizeOrphan({ ...run, apiError: { message: 'offline' } }).status, 'failed');
+  assert.equal(lib.finalizeOrphan({ workspace: temp, timeoutReason: 'total', timeoutSignaledAt: Date.now() }).status, 'timeout');
+});
+
 test('reconcileRuns 收口监督进程已退出的任务，且不会抢活着的锁', () => {
   const completedLog = path.join(temp, 'completed.stream.jsonl');
   fs.writeFileSync(completedLog, [

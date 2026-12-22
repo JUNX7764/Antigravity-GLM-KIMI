@@ -8,6 +8,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { withFileLock } from '../skills/kimi/scripts/kimi-lib.mjs';
 import * as check from '../skills/kimi/scripts/update-check.mjs';
 import * as plugin from '../skills/kimi/scripts/update-plugin.mjs';
 
@@ -563,6 +564,47 @@ test('runUpdate：安装包里的 plugin.json 名称或版本不对时拦截，a
 // 5. 升级成功与失败回滚
 // ---------------------------------------------------------------------------
 
+test('下载期间有任务抢先登记时拒绝安装，任务结束后可重试', async () => {
+  resetState();
+  seedOldInstall();
+  const file = path.join(stateHome, 'antigravity-kimi-status.json');
+  const claim = { runId: 'run-late', status: 'starting', supervisorPid: process.pid, pid: null };
+  const archive = buildArchive(TARGET);
+  const options = { env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` };
+  const state = await plugin.runUpdate({
+    ...options,
+    fetchImpl: async () => {
+      assert.equal(plugin.readUpdateStatus(stateHome).stage, 'downloading');
+      withFileLock(file + '.lock', () => fs.writeFileSync(file, JSON.stringify({ runs: { [claim.runId]: claim } })));
+      return new Response(archive);
+    },
+  });
+  assert.equal(state.status, 'failed');
+  assert.match(state.error, /Kimi 任务正在运行/);
+  assert.equal(plugin.isUpdateRunning(plugin.readUpdateStatus(stateHome)), false);
+  assert.equal(JSON.parse(installMarker()).version, CURRENT);
+  assert.deepEqual(agyCalls().map((args) => args[1]), ['validate']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).runs[claim.runId], claim);
+
+  // 同一任务以 runs 为准，过时的旧版 activeRun 副本不应阻止重试。
+  fs.writeFileSync(file, JSON.stringify({ runs: { [claim.runId]: { ...claim, status: 'done' } }, activeRun: claim }));
+  mockState.files.set('/download/plugin.tar.gz', archive);
+  const retry = await plugin.runUpdate(options);
+  assert.equal(retry.status, 'done', retry.error);
+});
+
+test('不能确认任务状态时保留安装目录，避免将损坏的文件当成空闲', async () => {
+  resetState();
+  seedOldInstall();
+  fs.writeFileSync(path.join(stateHome, 'antigravity-kimi-status.json'), '{"runs":');
+  const result = await plugin.runUpdate({ env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /无法确认当前 Kimi 任务状态/);
+  assert.deepEqual(mockState.hits, []);
+  assert.deepEqual(agyCalls(), []);
+  assert.equal(JSON.parse(installMarker()).version, CURRENT);
+});
+
 test('runUpdate：完整成功流程（下载 → 校验 → validate → 备份 → install → enable）并清掉旧缓存', async () => {
   resetState();
   seedOldInstall();
@@ -610,13 +652,41 @@ test('实际安装目录严格校验失败时回滚且不启用', async () => {
   assert.deepEqual(agyCalls().map((args) => args.slice(0, 2).join(' ')), ['plugin validate', 'plugin install', 'plugin validate']);
 });
 
-test('runUpdate：agy plugin install 失败时自动回滚旧插件', async () => {
+test('安装在派活锁内登记，备份和失败回滚期间保持 installing 且不长持锁', async () => {
   resetState();
   seedOldInstall();
   const env = testEnv({ FAKE_AGY_FAIL_INSTALL: '1' });
   mockState.files.set('/download/plugin.tar.gz', buildArchive(TARGET));
 
-  const state = await plugin.runUpdate({ env, stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+  const lock = path.join(stateHome, 'antigravity-kimi-status.json.lock');
+  const originalRename = fs.renameSync, originalCopy = fs.cpSync;
+  const phases = [];
+  const observe = (action) => {
+    const status = plugin.readUpdateStatus(stateHome);
+    phases.push([action, status.stage, plugin.isUpdateRunning(status), fs.existsSync(lock)]);
+  };
+  let state;
+  try {
+    fs.renameSync = (source, dest) => {
+      originalRename(source, dest);
+      if (dest === plugin.updateStatusFile(stateHome) && plugin.readUpdateStatus(stateHome).stage === 'installing') observe('publish');
+    };
+    fs.cpSync = (source, dest, options) => {
+      if (source === installDir) observe('backup');
+      if (dest === installDir) observe('rollback');
+      return originalCopy(source, dest, options);
+    };
+    state = await plugin.runUpdate({ env, stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+  } finally {
+    fs.renameSync = originalRename;
+    fs.cpSync = originalCopy;
+  }
+  assert.deepEqual(phases, [
+    ['publish', 'installing', true, true],
+    ['backup', 'installing', true, false],
+    ['rollback', 'installing', true, false],
+  ]);
+  assert.equal(plugin.isUpdateRunning(plugin.readUpdateStatus(stateHome)), false);
   assert.equal(state.status, 'failed');
   assert.equal(state.stage, 'failed');
   assert.match(state.error, /install/);
@@ -715,12 +785,9 @@ test('防并发与状态收口：已有存活升级进程时拒绝重复启动�
   assert.equal(plugin.collapseStaleStatus(stateHome).status, 'failed', '收口后不再重复改写');
 });
 
-test('update-plugin.mjs 作为独立 CLI 进程跑完整升级（server 用 detached 拉起的就是它）', async () => {
-  resetState();
-  seedOldInstall();
-  mockState.files.set('/download/plugin.tar.gz', buildArchive(TARGET));
+async function runUpdaterCli(args = ['--target', TARGET, '--url', `${mockBase}/download/plugin.tar.gz`]) {
   // 必须异步拉起：mock 服务和本测试在同一个进程里，spawnSync 会把事件循环卡死
-  const child = spawn(process.execPath, [updaterScript, '--target', TARGET, '--url', `${mockBase}/download/plugin.tar.gz`], {
+  const child = spawn(process.execPath, [updaterScript, ...args], {
     cwd: temp,
     env: { ...process.env, ...testEnv() },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -731,9 +798,42 @@ test('update-plugin.mjs 作为独立 CLI 进程跑完整升级（server 用 deta
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   const code = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => { child.kill(); reject(new Error(`updater CLI 超时\n${stdout}\n${stderr}`)); }, 60000);
-    child.once('exit', (value) => { clearTimeout(timer); resolve(value); });
+    child.once('close', (value) => { clearTimeout(timer); resolve(value); });
     child.once('error', (error) => { clearTimeout(timer); reject(error); });
   });
+  return { code, stdout, stderr };
+}
+
+test('独立升级进程同样拒绝旧版 activeRun 中的运行任务，不触发下载或安装', async () => {
+  resetState();
+  seedOldInstall();
+  const activeRun = { runId: 'run-manual', status: 'running', pid: process.pid };
+  fs.writeFileSync(path.join(stateHome, 'antigravity-kimi-status.json'), JSON.stringify({ activeRun }));
+  const { code, stderr } = await runUpdaterCli();
+  assert.equal(code, 1);
+  assert.match(stderr, /Kimi 任务正在运行/);
+  assert.equal(plugin.readUpdateStatus(stateHome).status, 'failed');
+  assert.equal(JSON.parse(installMarker()).version, CURRENT);
+  assert.deepEqual(mockState.hits, []);
+  assert.deepEqual(agyCalls(), []);
+});
+
+test('另一个独立 CLI 查询版本失败时不得解除安装中的互斥标记', async () => {
+  resetState();
+  plugin.patchUpdateStatus({ status: 'running', stage: 'installing', pid: process.pid }, stateHome);
+  const { code } = await runUpdaterCli([]);
+  assert.notEqual(code, 0);
+  const current = plugin.readUpdateStatus(stateHome);
+  assert.equal(current.stage, 'installing');
+  assert.equal(plugin.isUpdateRunning(current), true);
+  assert.equal(current.pid, process.pid);
+});
+
+test('update-plugin.mjs 作为独立 CLI 进程跑完整升级（server 用 detached 拉起的就是它）', async () => {
+  resetState();
+  seedOldInstall();
+  mockState.files.set('/download/plugin.tar.gz', buildArchive(TARGET));
+  const { code, stdout, stderr } = await runUpdaterCli();
   assert.equal(code, 0, `${stdout}\n${stderr}`);
   const state = plugin.readUpdateStatus(stateHome);
   assert.equal(state.status, 'done');

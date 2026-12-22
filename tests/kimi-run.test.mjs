@@ -186,7 +186,7 @@ test('非法档位被忽略并给出提示，不会阻断派活', () => {
 });
 
 
-test('默认 auto，旧 yolo 记忆迁移，显式 yolo 仍须确认', () => {
+test('默认 auto；绑定或项目记忆中的 yolo 必须确认，单次允许不放宽后续权限', () => {
   const isolated = path.join(temp, 'permission-state');
   fs.mkdirSync(isolated);
   const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_NO_FLAGS: '1', FAKE_RUN_LOG: path.join(temp, 'permission.log') };
@@ -199,14 +199,22 @@ test('默认 auto，旧 yolo 记忆迁移，显式 yolo 仍须确认', () => {
   let launched = fs.readFileSync(extra.FAKE_RUN_LOG, 'utf8').trim().split('\n').map(JSON.parse);
   assert.ok(!launched.at(-1).argv.includes('--auto') && !launched.at(-1).argv.includes('--yolo'));
 
-  assert.equal(run(['bind', '--conv-id', 'conv-legacy', workspace, '--model', SUPPORTED, '--permission', 'yolo'], extra).status, 0);
-  const legacy = run([...command, '--conv-id', 'conv-legacy'], extra);
-  assert.equal(legacy.status, 0, JSON.stringify(legacy.data));
-  assert.equal(legacy.data.run.permissionMode, 'auto');
-  assert.ok(legacy.data.run.warnings.some((w) => w.includes('旧的项目或对话记忆')));
+  const bound = run(['bind', '--conv-id', 'conv-legacy', workspace, '--model', SUPPORTED, '--permission', 'yolo'], extra);
+  assert.equal(bound.status, 0);
+  assert.match(bound.data.warnings.join(''), /派活会被拦截/);
+  const inherited = ['run', workspace, '--conv-id', 'conv-legacy', '--prompt', '继承权限'];
+  assert.equal(run(inherited, extra).data.blocked.code, 'PERMISSION_UNSUPPORTED');
+  assert.equal(run(command, extra).data.blocked.code, 'PERMISSION_UNSUPPORTED');
+  assert.equal(run([...inherited, '--permission', 'auto'], extra).data.blocked.code, 'PERMISSION_CHANGED');
+  assert.equal(run([...command, '--permission', 'auto'], extra).data.blocked.code, 'PERMISSION_CHANGED');
+  assert.equal(fs.readFileSync(extra.FAKE_RUN_LOG, 'utf8').trim().split('\n').length, 1);
+  const single = run([...inherited, '--allow-auto'], extra);
+  assert.equal(single.status, 0, single.stderr);
+  assert.equal(single.data.run.effectivePermissionMode, 'auto');
+  assert.equal(run(inherited, extra).data.blocked.code, 'PERMISSION_UNSUPPORTED');
   const saved = JSON.parse(fs.readFileSync(path.join(isolated, 'antigravity-kimi-status.json'), 'utf8'));
-  assert.equal(saved.conversations['conv-legacy'].permissionMode, 'auto');
-  assert.equal(Object.values(saved.workspaceDefaults)[0].permissionMode, 'auto');
+  assert.equal(saved.conversations['conv-legacy'].permissionMode, 'yolo');
+  assert.equal(Object.values(saved.workspaceDefaults)[0].permissionMode, 'yolo');
 
   const blocked = run([...command, '--permission', 'yolo'], extra);
   assert.equal(blocked.data.blocked.code, 'PERMISSION_UNSUPPORTED');
@@ -217,8 +225,11 @@ test('默认 auto，旧 yolo 记忆迁移，显式 yolo 仍须确认', () => {
   assert.equal(allowed.data.run.permissionDowngraded, true);
 
   const rebound = run(['bind', '--conv-id', 'conv-rebind', workspace, '--model', SUPPORTED], extra);
-  assert.equal(rebound.data.binding.permissionMode, 'auto');
-  assert.ok(rebound.data.warnings.some((w) => w.includes('旧的项目记忆')));
+  assert.equal(rebound.data.binding.permissionMode, 'yolo');
+  assert.match(rebound.data.warnings.join(''), /派活会被拦截/);
+  const confirmed = run(['bind', '--conv-id', 'conv-rebind', workspace, '--model', SUPPORTED, '--permission', 'auto'], extra);
+  assert.equal(confirmed.data.binding.permissionMode, 'auto');
+  assert.equal(run([...command, '--conv-id', 'conv-rebind'], extra).status, 0);
 });
 
 test('支持权限参数的 CLI 保留显式 yolo', () => {
@@ -902,4 +913,169 @@ test('手动延时在下一次心跳后保留，旧截止时间不再结束运�
     if (previous === undefined) delete process.env.KIMI_COLLABORATOR_STATE_HOME;
     else process.env.KIMI_COLLABORATOR_STATE_HOME=previous;
   }
+});
+
+test('未生成会话时也锁定项目和模型线路，不能用并发、新开或旧表单跳过', () => {
+  const dir = path.join(temp, 'bound-target'), second = path.join(dir, 'other');
+  fs.mkdirSync(second, { recursive: true });
+  const config = path.join(dir, 'config.toml');
+  fs.writeFileSync(config, CONFIG);
+  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  const scope = ['--conv-id', 'new-target-lock'];
+  const bindArgs = ['bind', workspace, ...scope, '--model', SUPPORTED];
+  const bind = run([...bindArgs, '--binding-revision', 'none'], extra).data.binding;
+  assert.equal(bind.sessionId, null);
+  const command = ['run', workspace, ...scope, '--prompt', '不要串项目'];
+  const wrong = ['run', second, ...scope, '--prompt', '意外目录', '--allow-concurrent', '--new-session'];
+  assert.equal(run(wrong, extra).data.blocked.code, 'BINDING_WORKSPACE_MISMATCH');
+  assert.equal(run([...command, '--model', UNSUPPORTED], extra).data.blocked.code, 'BINDING_MODEL_MISMATCH');
+  assert.equal(run([...bindArgs, '--binding-revision', 'none'], extra).data.blocked.code, 'BINDING_CHANGED');
+  fs.writeFileSync(config, CONFIG.replace('example.invalid', 'other.invalid'));
+  for (const args of [command, [...command, '--new-session'], [...bindArgs, '--model-route', bind.route]]) {
+    assert.equal(run(args, extra).data.blocked.code, 'MODEL_ROUTE_CHANGED');
+  }
+  assert.equal(fs.existsSync(extra.FAKE_RUN_LOG), false);
+  assert.deepEqual(run(['bind', ...scope], extra).data.binding, bind);
+  const rebound = run([...bindArgs, '--binding-revision', bind.revision], extra).data.binding;
+  assert.notEqual(rebound.route, bind.route);
+  assert.equal(run([...bindArgs, '--binding-revision', bind.revision], extra).data.blocked.code, 'BINDING_CHANGED');
+  assert.equal(run(command, extra).status, 0);
+});
+
+test('普通任务登记后重查绑定、模型配置与 CLI，变动时不派活且无残留占用', () => {
+  const dir = path.join(temp, 'launch-recheck');
+  fs.mkdirSync(dir);
+  const config = path.join(dir, 'config.toml');
+  const hook = path.join(dir, 'gate.cjs');
+  const bin = path.join(dir, 'fake-kimi');
+  fs.copyFileSync(env.KIMI_BIN, bin);
+  const extra = { KIMI_BIN: bin, KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  fs.writeFileSync(hook, `const fs = require('node:fs'), cp = require('node:child_process');
+const open = fs.openSync;
+let entered = false;
+fs.openSync = function(file, ...args) {
+  if (!entered && String(file).endsWith('.stream.jsonl')) {
+    entered = true;
+    if (process.env.CHANGE === 'route') {
+      const cfg = process.env.KIMI_CODE_HOME + '/config.toml';
+      fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace('example.invalid', 'other.invalid'));
+    } else if (process.env.CHANGE === 'cli') {
+      fs.appendFileSync(process.env.KIMI_BIN, '\\n');
+    } else {
+      cp.execFileSync(process.execPath, JSON.parse(process.env.CLEAR_ARGS), { env: { ...process.env, NODE_OPTIONS: '' } });
+    }
+  }
+  return open.call(this, file, ...args);
+};\n`);
+  const scope = ['--conv-id', 'before-start'];
+  for (const [change, code] of [['clear','BINDING_CHANGED'], ['route','MODEL_ROUTE_CHANGED'], ['cli','CLI_CHANGED']]) {
+    fs.writeFileSync(config, CONFIG);
+    const previous = run(['bind', workspace, ...scope, '--model', SUPPORTED], extra).data.binding;
+    const result = run(['run', workspace, ...scope, '--prompt', '核对变动', '--effort', 'low'], {
+      ...extra, NODE_OPTIONS: '--require=' + JSON.stringify(hook), CHANGE: change, CLEAR_ARGS: JSON.stringify([runner, 'bind', ...scope, '--clear']),
+    });
+    assert.equal(result.data.blocked?.code, code, result.stderr);
+    const st = JSON.parse(fs.readFileSync(path.join(dir, 'antigravity-kimi-status.json')));
+    assert.deepEqual(st.conversations['conv-before-start'], change === 'clear' ? undefined : previous);
+    assert.deepEqual(st.runs, {});
+    assert.equal(st.activeRun, null);
+    assert.equal(fs.existsSync(extra.FAKE_RUN_LOG), false);
+  }
+});
+
+test('绑定期间另一对话更改项目权限，旧默认值不能写回', () => {
+  const dir = path.join(temp, 'default-race');
+  fs.mkdirSync(dir);
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir };
+  const change = ['bind', workspace, '--model', SUPPORTED, '--conv-id', 'first', '--permission'];
+  assert.equal(run([...change, 'auto'], extra).status, 0);
+  const hook = path.join(dir, 'gate.cjs');
+  fs.writeFileSync(hook, `const fs = require('node:fs'), cp = require('node:child_process');
+const open = fs.openSync;
+fs.openSync = function(file, ...args) {
+  if (String(file).endsWith('antigravity-kimi-status.json.lock')) {
+    fs.openSync = open;
+    cp.execFileSync(process.execPath, JSON.parse(process.env.SWITCH_DEFAULT), { env: { ...process.env, NODE_OPTIONS: '' } });
+  }
+  return open.call(this, file, ...args);
+};`);
+  const result = run(['bind', workspace, '--conv-id', 'second', '--model', SUPPORTED], {
+    ...extra, NODE_OPTIONS: '--require=' + JSON.stringify(hook), SWITCH_DEFAULT: JSON.stringify([runner, ...change, 'yolo']),
+  });
+  assert.equal(result.data.blocked?.code, 'BINDING_CHANGED', JSON.stringify(result.data));
+  assert.equal(run(['status', workspace], extra).data.workspaceDefault.permissionMode, 'yolo');
+  assert.equal(run(['bind', '--conv-id', 'second'], extra).data.binding, null);
+});
+
+test('续聊核验完成后历史被另一客户端更新，拦截启动并保留原绑定', () => {
+  const dir = path.join(temp, 'wire-race');
+  const sessionDir = path.join(dir, 'sessions/group/session_wire');
+  const wire = path.join(sessionDir, 'agents/main/wire.jsonl');
+  fs.mkdirSync(path.dirname(wire), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'config.toml'), CONFIG);
+  fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED }) + '\n');
+  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: path.join(dir, 'called') };
+  fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_wire', sessionDir, workDir: workspace }]));
+  const scope = ['--conv-id', 'wire'];
+  const binding = run(['bind', workspace, ...scope, '--model', SUPPORTED, '--session', 'session_wire'], extra).data.binding;
+  assert.equal(binding.sessionId, 'session_wire');
+  const hook = path.join(dir, 'gate.cjs');
+  fs.writeFileSync(hook, `const fs = require('node:fs'), open = fs.openSync;
+fs.openSync = function(file, ...args) {
+  if (String(file).endsWith('.stream.jsonl')) fs.appendFileSync(process.env.WIRE, process.env.CHANGE);
+  return open.call(this, file, ...args);
+};`);
+  const result = run(['run', workspace, ...scope, '--prompt', '检查历史'], {
+    ...extra, NODE_OPTIONS: '--require=' + JSON.stringify(hook), WIRE: wire, CHANGE: JSON.stringify({ type: 'profile.bind', modelAlias: UNSUPPORTED }),
+  });
+  assert.equal(result.data.blocked?.code, 'SESSION_CHANGED', JSON.stringify(result.data));
+  assert.equal(fs.existsSync(extra.FAKE_RUN_LOG), false);
+  assert.deepEqual(run(['bind', ...scope], extra).data.binding, binding);
+});
+
+test('升级安装与派活共用状态锁，下载、升级退出或失败后不误拦', () => {
+  const dir = path.join(temp, 'upgrade-exclusion');
+  fs.mkdirSync(dir);
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  const command = ['run', workspace, '--model', SUPPORTED, '--prompt', '验证安装互斥', '--allow-concurrent'];
+  const write = (stage, status = 'running', pid = process.pid) =>
+    fs.writeFileSync(path.join(dir, 'antigravity-kimi-update-status.json'), JSON.stringify({ pid, status, stage }));
+  write('installing');
+  assert.equal(run(command, extra).data.blocked.code, 'UPDATE_IN_PROGRESS');
+  assert.equal(fs.existsSync(extra.FAKE_RUN_LOG), false);
+  for (const allowed of [['downloading'], ['failed', 'failed'], ['installing', 'running', 999999]]) {
+    write(...allowed);
+    const result = run(command, extra);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test('重用强制续聊授权只接受最新绑定的原始确认，不重签、不跨线路、不复活', () => {
+  const dir = path.join(temp, 'approval-sync');
+  const sessionDir = path.join(dir, 'sessions/group/session_grant');
+  fs.mkdirSync(path.join(sessionDir, 'agents/main'), { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, 'agents/main/wire.jsonl'), JSON.stringify({ type: 'profile.bind', modelAlias: UNSUPPORTED }));
+  const config = path.join(dir, 'config.toml');
+  fs.writeFileSync(config, CONFIG);
+  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: path.join(dir, 'sessions.json') };
+  fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_grant', sessionDir, workDir: workspace }]));
+  const scope = [workspace, '--conv-id', 'grant'];
+  const args = ['bind', ...scope, '--model', SUPPORTED, '--session', 'session_grant'];
+  const first = run([...args, '--force-resume'], extra).data.binding;
+  const grant = first.forceResumeApproval;
+  const sync = (binding, id = grant.id) => [...args, '--binding-revision', binding.revision, '--model-route', first.route, '--resume-approval-id', id];
+  assert.equal(run(sync(first, 'not-the-id'), extra).data.blocked.code, 'RESUME_APPROVAL_CHANGED');
+  assert.equal(run([...args, '--model-route', first.route], extra).data.blocked.code, 'SESSION_MODEL_MISMATCH');
+  const second = run(sync(first), extra).data.binding;
+  assert.deepEqual(second.forceResumeApproval, grant);
+  assert.equal(run(sync(first), extra).data.blocked.code, 'BINDING_CHANGED');
+  fs.writeFileSync(config, CONFIG.replace('example.invalid', 'other.invalid'));
+  assert.equal(run(sync(second), extra).data.blocked.code, 'MODEL_ROUTE_CHANGED');
+  fs.writeFileSync(config, CONFIG);
+  const result = run(['run', ...scope, '--prompt', '只用一次'], extra);
+  assert.equal(result.data.run.resumedSession, true);
+  const after = run(['bind', '--conv-id', 'grant'], extra).data.binding;
+  assert.equal(after.forceResumeApproval, null);
+  assert.equal(run(sync(second), extra).data.blocked.code, 'BINDING_CHANGED');
+  assert.equal(run(sync(after), extra).data.blocked.code, 'RESUME_APPROVAL_CHANGED');
 });

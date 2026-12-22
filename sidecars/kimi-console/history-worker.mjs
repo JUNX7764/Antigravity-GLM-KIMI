@@ -112,7 +112,14 @@ function runCommand(args) {
   return data;
 }
 function bind(p) {
-  const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL), '--permission', String(p.permissionMode || p.permission || lib.DEFAULT_PERMISSION)];
+  const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL)];
+  // 未显式选权限时由运行器沿用绑定或项目记忆，不能代用户把 yolo 改成 auto。
+  if (p.permissionMode || p.permission) args.push('--permission', String(p.permissionMode || p.permission));
+  for (const [key, flag] of [['bindingRevision', '--binding-revision'], ['modelRoute', '--model-route'], ['resumeApprovalId', '--resume-approval-id']]) {
+    if (!Object.hasOwn(p, key)) continue;
+    if (typeof p[key] !== 'string' || !p[key] || p[key].startsWith('-')) throw new Error('绑定信息无效，请刷新后再试');
+    args.push(flag, p[key]);
+  }
   if (p.effort) args.push('--effort', String(p.effort));
   if (p.sessionId) { validateSessionDirectory(currentSession(p.sessionId)); args.push('--session', String(p.sessionId)); }
   if (yes(p.forceResume)) args.push('--force-resume');
@@ -125,6 +132,11 @@ function bind(p) {
 }
 function handoff(p) {
   const id = convId(p), state = lib.readStatus(), binding = lib.getConversation(state, id);
+  if (Object.hasOwn(p, 'bindingRevision') && p.bindingRevision !== (binding ? binding.revision : 'none')) {
+    const error = new Error('当前绑定已变更，请刷新后重新交接');
+    error.status = 409;
+    throw error;
+  }
   const requested = Object.hasOwn(p, 'sessionId') ? p.sessionId : binding?.sessionId;
   const boundRecovery = !!binding && requested === (binding.sessionId || '') && lib.sameDir(p.workspace || binding.workspace, binding.workspace) && !exists(binding.workspace);
   const dir = boundRecovery ? lib.normalizeWorkspace(binding.workspace) : workspace({ workspace: p.workspace || binding?.workspace });
