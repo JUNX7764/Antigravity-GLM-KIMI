@@ -78,6 +78,7 @@ if (process.env.FAKE_GIT_COMMIT) {
 }
 if (process.env.FAKE_REBIND) require('node:child_process').execFileSync(process.execPath, JSON.parse(process.env.FAKE_REBIND));
 if (process.env.FAKE_RUNNING_STATE) fs.copyFileSync(process.env.KIMI_COLLABORATOR_STATE_HOME + '/antigravity-kimi-status.json', process.env.FAKE_RUNNING_STATE);
+if (process.env.FAKE_LATE_ERROR) { process.stderr.write('warning: retrying\nerror: fixture unavailable\n'); process.exitCode = 1; return; }
 console.log(JSON.stringify({ role: 'meta', type: 'system.version', version: 'fake 1.0' }));
 console.log(JSON.stringify({ role: 'assistant', content: '已完成' }));
 console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'session_fake' }));
@@ -1078,4 +1079,42 @@ test('重用强制续聊授权只接受最新绑定的原始确认，不重签�
   assert.equal(after.forceResumeApproval, null);
   assert.equal(run(sync(second), extra).data.blocked.code, 'BINDING_CHANGED');
   assert.equal(run(sync(after), extra).data.blocked.code, 'RESUME_APPROVAL_CHANGED');
+});
+
+
+test('status 能补采监督退出后落盘的 CLI 错误，但不会把普通工具输出当作失败', () => {
+  const dir = path.join(temp, 'recover-stderr');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'antigravity-kimi-status.json');
+  const snapshot = path.join(dir, 'running.json');
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir };
+  const scope = [workspace, '--conv-id', 'late-error'];
+  assert.equal(run(['bind', ...scope, '--model', SUPPORTED], extra).status, 0);
+  const failed = run(['run', ...scope, '--prompt', '错误夹具'], {
+    ...extra, FAKE_RUNNING_STATE: snapshot, FAKE_LATE_ERROR: '1',
+  });
+  assert.equal(failed.data.run.status, 'failed');
+  const replay = (change = {}) => {
+    const state = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+    Object.assign(state.runs[failed.data.run.runId], change);
+    fs.writeFileSync(file, JSON.stringify(state));
+    const result = run(['status', ...scope], extra);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.data.reconciled, [failed.data.run.runId]);
+    return result.data.lastRun;
+  };
+  // 日志来自真实 runner 和临时 CLI；重放监督进程最后一次持久化的运行中状态。
+  const recovered = replay();
+  assert.equal(recovered.status, 'failed');
+  assert.equal(recovered.cliErrorLine, 'error: fixture unavailable');
+  assert.equal(recovered.exitCode, null);
+  assert.equal(replay({ stopSignaledAt: Date.now() }).status, 'stopped');
+  assert.equal(replay({ timeoutSignaledAt: Date.now() }).status, 'timeout');
+  fs.writeFileSync(recovered.logFile, JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'session_fake' }));
+  assert.equal(replay().status, 'done');
+  fs.writeFileSync(recovered.logFile, '');
+  fs.writeFileSync(recovered.stderrFile, 'normal tool output');
+  assert.equal(replay().status, 'orphaned');
+  fs.unlinkSync(recovered.stderrFile);
+  assert.equal(replay().status, 'orphaned');
 });

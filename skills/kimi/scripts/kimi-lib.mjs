@@ -1484,11 +1484,30 @@ export function applyStreamEvent(progress, event) {
   }
 }
 
+function cliErrorLineFrom(line) {
+  return /^error:/i.test(line.trim()) ? oneLine(line, 300) : null;
+}
+
 /** 处理一行 stderr（Kimi 把工具输出与错误信息写到 stderr）。 */
 export function applyStderrLine(progress, line) {
   if (!line || !line.trim()) return;
   appendRunLog(progress, "stderr", line);
-  if (/^error:/i.test(line.trim())) progress.cliErrorLine = oneLine(line, 300);
+  const error = cliErrorLineFrom(line);
+  if (error) progress.cliErrorLine = error;
+}
+
+// stderr 还含大量普通工具输出；不把它们整份加载或复制进任务状态。
+function recoverStderrError(file) {
+  if (!file) return null;
+  let lastError = null;
+  try {
+    for (const line of iterLines(file, { fromEndBytes: 128 * 1024 })) {
+      lastError = cliErrorLineFrom(line) || lastError;
+    }
+  } catch {
+    // 旧任务没有独立 stderr，日志也可能已经清理。
+  }
+  return lastError;
 }
 
 /**
@@ -1758,7 +1777,10 @@ export const ORPHAN_INTERRUPTED_NOTE = "监督进程已退出，Kimi 也已结�
 export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   const git = gitSnapshot(run.workspace);
   const recovered = readStreamLog(run.logFile);
-  const failed = Boolean(recovered?.apiError || recovered?.cliErrorLine || run.apiError || run.cliErrorLine);
+  // 监督退出后子进程仍会写 stderr。仅在未正常结束、没有已送达的停止信号时用它补证。
+  const cliErrorLine = run.cliErrorLine || (!recovered?.completed && !run.timeoutSignaledAt && !run.stopSignaledAt
+    ? recoverStderrError(run.stderrFile) : null);
+  const failed = Boolean(recovered?.apiError || run.apiError || cliErrorLine);
   const completed = !failed && Boolean(recovered?.completed);
   const timedOut = !completed && !failed && Boolean(run.timeoutSignaledAt);
   const stopped = !completed && !failed && !timedOut && Boolean(run.stopSignaledAt);
@@ -1793,7 +1815,7 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
     steps: recovered?.steps?.length ? recovered.steps : run.steps || [],
     logs: recovered?.logs?.length ? recovered.logs : run.logs || [],
     apiError: recovered?.apiError || run.apiError || null,
-    cliErrorLine: recovered?.cliErrorLine || run.cliErrorLine || null,
+    cliErrorLine,
     intercepted: Boolean(recovered?.intercepted || run.intercepted),
     interceptions: recovered?.interceptions?.length ? recovered.interceptions : run.interceptions || [],
     exitCode: null,
