@@ -2188,3 +2188,21 @@ test('工作区 Diff 支持符号链接项目中的未跟踪文件预览', async
   const result = workspaceDiff({ dir: linked, lazy: true, file: 'untracked.txt' });
   assert.match(result.files[0].patch, /\+未跟踪内容/);
 });
+
+test('用户启用 Git 颜色或分支标题时，控制台仍只展示真实改动和纯文本补丁', async () => {
+  const repo = makeRepo(path.join(temp, 'git-display'));
+  const diff = async () => {
+    const response = await api('/api/diff?' + new URLSearchParams({ workspace: repo }));
+    assert.equal(response.status, 200);
+    return response.data;
+  };
+  const baseline = await diff();
+  for (const [setting, value] of [['color.status', 'always'], ['color.diff', 'always'], ['status.branch', 'true']]) {
+    assert.equal(spawnSync('git', ['config', '--local', setting, value], { cwd: repo }).status, 0);
+  }
+  const formatted = await diff();
+  assert.deepEqual(formatted.summary, { files: 5, added: 4, deleted: 2 });
+  assert.deepEqual(formatted.files, baseline.files);
+  assert.equal(formatted.status, baseline.status);
+  assert.equal(formatted.diffStat, baseline.diffStat);
+});

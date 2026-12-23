@@ -2194,7 +2194,10 @@ export function getCliCapabilities(opts = {}) {
 // ---------------------------------------------------------------------------
 
 export function gitCapture(cwd, args, timeoutMs = 15000) {
-  const res = spawnSync("git", ["--no-optional-locks", "-c", "core.quotepath=false", ...args], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 });
+  // 输出会被解析或作为补丁交给面板。保留合法文件名，不靠事后删除 ANSI 字符修正路径。
+  const res = spawnSync("git", [
+    "--no-optional-locks", "-c", "core.quotepath=false", "-c", "color.status=never", "-c", "color.diff=never", ...args,
+  ], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 });
   if (res.error || res.status !== 0) return null;
   return (res.stdout || "").replace(/\n$/, "");
 }
@@ -2213,7 +2216,7 @@ export function gitSnapshot(workspace, { withDiffStat = true } = {}) {
     isRepo: true,
     branch: gitCapture(dir, ["rev-parse", "--abbrev-ref", "HEAD"]),
     head,
-    status: gitCapture(dir, ["-c", "status.relativePaths=true", "status", "--short", "--untracked-files=all", "--", "."]) || "",
+    status: gitCapture(dir, ["-c", "status.relativePaths=true", "status", "--short", "--no-branch", "--no-show-stash", "--untracked-files=all", "--", "."]) || "",
     diffStat: withDiffStat ? gitCapture(dir, ["diff", "--relative", "--stat", ...(head ? ["HEAD"] : ["--cached"]), "--", "."]) || "" : "",
   };
 }
