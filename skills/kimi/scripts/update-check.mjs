@@ -190,10 +190,11 @@ export function pickRelease(releases, cfg) {
 }
 
 /** 最高正式 vX.Y.Z tag；没有候选时返回 null。 */
-export function pickTag(tags, cfg) {
+export function pickTag(tags, cfg, excludedTags = new Set()) {
   let best = null;
   for (const tag of Array.isArray(tags) ? tags : []) {
     const name = str(isTable(tag) ? tag.name : tag).trim();
+    if (excludedTags.has(name)) continue;
     const parsed = parseSemver(name);
     if (!parsed || parsed.prerelease) continue;
     if (best && compareSemver(parsed.version, best.parsed.version) !== 1) continue;
@@ -237,7 +238,14 @@ export async function resolveLatest(options = {}) {
   ]);
   if (!releases.ok && !tags.ok) throw releases.error;
   const fromRelease = releases.ok ? pickRelease(releases.data, cfg) : null;
-  const fromTag = tags.ok ? pickTag(tags.data, cfg) : null;
+  // GitHub 允许用 vX.Y.Z 发布预览版。已明确标为草稿或预发布的同名 tag 不再作为正式版兜底。
+  const excludedTags = new Set();
+  if (releases.ok && Array.isArray(releases.data)) {
+    for (const release of releases.data) {
+      if (release?.draft === true || release?.prerelease === true) excludedTags.add(str(release.tag_name).trim());
+    }
+  }
+  const fromTag = tags.ok ? pickTag(tags.data, cfg, excludedTags) : null;
   if (fromRelease && fromTag) return isVersionNewer(fromTag.version, fromRelease.version) ? fromTag : fromRelease;
   return fromRelease || fromTag || null;
 }
