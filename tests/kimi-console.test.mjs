@@ -468,7 +468,17 @@ test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
   page.setDefaultTimeout(5000);
   await page.addInitScript((workspace) => { window.sidecar = { conversationId: 'ui-permission', getWorkspaceUris: async () => [new URL('file://' + workspace).href], fetch: window.fetch.bind(window), agent: { sendMessage: async () => {} } }; }, current);
   let supported = false, bound = true;
-  const posts = [];
+  const submit = async () => {
+    // A click can resolve before Playwright handles the network route. Read
+    // this click's request and finish its refresh before changing permissions.
+    const [response] = await Promise.all([
+      page.waitForResponse('**/api/bind'),
+      page.locator('#apply').click(),
+    ]);
+    assert.equal(response.status(), 200);
+    await page.waitForFunction(() => document.querySelector('#notice').dataset.tone === 'success');
+    return response.request().postDataJSON();
+  };
   await page.route('**/api/status?**', async (route) => {
     const response = await route.fetch(); const body = await response.json();
     body.cliCapabilities = { promptAcceptsPermissionFlags: supported };
@@ -476,7 +486,7 @@ test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
     body.defaults = { model, permissionMode: 'yolo' };
     return route.fulfill({ response, json: body });
   });
-  await page.route('**/api/bind', async (route) => { posts.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true, message: 'done' } }); });
+  await page.route('**/api/bind', route => route.fulfill({ json: { ok: true, message: 'done' } }));
   await page.goto(base);
   await page.waitForFunction(() => document.getElementById('workspace').textContent.includes('当前工作目录'));
   assert.equal(await page.locator('#permissionSelector').isHidden(), true);
@@ -500,8 +510,7 @@ test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
   await page.uncheck('#showAll');
   assert.equal(await page.isDisabled('#apply'), true);
   await page.check('#confirmAuto');
-  await page.locator('#apply').click();
-  assert.equal(posts.at(-1).permissionMode, 'auto');
+  assert.equal((await submit()).permissionMode, 'auto');
   bound = false;
   await page.locator('#refresh').click();
   await page.waitForFunction(() => document.getElementById('lock').textContent === '未锁定');
@@ -512,12 +521,11 @@ test('权限选择器随 CLI 能力显示并提交正确权限', async (t) => {
   await page.locator('#refresh').click();
   await page.waitForSelector('#permissionSelector:not([hidden])');
   assert.equal(await page.locator('input[name=permission]:checked').inputValue(), 'yolo');
-  await page.locator('#apply').click();
-  assert.equal(posts.at(-1).permissionMode, 'yolo');
-  assert.equal(posts.at(-1).bindingRevision, 'none');
+  const yolo = await submit();
+  assert.equal(yolo.permissionMode, 'yolo');
+  assert.equal(yolo.bindingRevision, 'none');
   await page.locator('input[name=permission][value=auto]').check();
-  await page.locator('#apply').click();
-  assert.equal(posts.at(-1).permissionMode, 'auto');
+  assert.equal((await submit()).permissionMode, 'auto');
 });
 
 /* --------------------------------------------------------------------------
