@@ -63,6 +63,7 @@ if (args.includes('--version')) { console.log('2.10.1'); process.exit(0); }
 if (args.includes('--help')) process.exit(0);
 if (args.includes('__kimi_collaborator_probe__')) { console.error('Cannot combine --prompt with --yolo.'); process.exit(1); }
 const mark = name => fs.writeFileSync(process.env.HOME + '/' + name, String(process.pid));
+if (process.env.IGNORE_STOP) process.on('SIGTERM', () => mark('got-term'));
 if (process.env.SLOW_STOP) process.on('SIGTERM', () => {
   fs.writeFileSync(process.env.HOME + '/mode', 'failed');
   mark('got-term');
@@ -191,6 +192,23 @@ test('收到停止信号后仍在运行，强杀前归属变化则拒绝，后�
   assert.equal(f.read().activeRun.stopRequested, false);
   f.write('finish', '1');
   assert.equal((await task).data.run.status, 'done');
+});
+
+test('进程忽略首次停止时，重新核验归属后结束实际 CLI 并等待退出', async t => {
+  const f = fixture(t);
+  // Linux must recognize the real bwrap command, not just the simulated title.
+  if (process.platform === 'linux') f.write('ps', '#!/bin/sh\nexec /bin/ps "$@"\n');
+  const task = f.run(0, { IGNORE_STOP: '1' });
+  await f.ready();
+  const { runId, pid } = f.read().activeRun;
+  const actual = Number(fs.readFileSync(f.file('ready'), 'utf8'));
+  if (process.platform === 'linux') assert.notEqual(pid, actual);
+  const result = await f.stop(runId);
+  assert.equal(result.code, 0, result.data.message);
+  assert.equal(fs.readFileSync(f.file('got-term'), 'utf8'), String(actual));
+  assert.equal((await task).data.run.status, 'stopped');
+  assert.throws(() => process.kill(actual, 0), { code: 'ESRCH' });
+  assert.equal(f.read().activeRun, null);
 });
 
 test('无人监督时核对任务日志身份，停止后按退出事实补采', async t => {

@@ -34,8 +34,11 @@ function macPolicy(dirs, denied) {
   return args;
 }
 
-function linuxPolicy(dirs, denied) {
-  const args = ['--ro-bind', '/', '/', '--dev', '/dev'];
+function linuxPolicy(dirs, denied, service = false) {
+  // Keep the bwrap monitor outside the application's process group. The KAP
+  // service belongs to its runner, but normal jobs may outlive their supervisor.
+  const args = ['--ro-bind', '/', '/', '--dev', '/dev', '--new-session'];
+  if (service) args.push('--die-with-parent');
   for (const name of dirs) args.push('--bind', name, name);
   for (const name of denied) args.push('--ro-bind', name, name);
   return [...args, '--'];
@@ -108,7 +111,7 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
       fs.writeFileSync(configFd, profile.text);
       denied.push(config);
     }
-    const policy = process.platform === 'darwin' ? macPolicy(writable, denied) : linuxPolicy(writable, denied);
+    const policy = process.platform === 'darwin' ? macPolicy(writable, denied) : linuxPolicy(writable, denied, args[0] === 'web');
     return {
       bin: program, args: [...policy, bin, ...args],
       env: { ...env, ...profile?.env, KIMI_CODE_HOME: runtime, TMPDIR: temp + path.sep, TEMP: temp, TMP: temp,
@@ -131,5 +134,25 @@ export function isKimiWrapper(pid, bin) {
     const end = args.indexOf('--');
     return end > 6 && args[1] === '--ro-bind' && args[2] === '/' && args[3] === '/' &&
       fs.realpathSync(args[end + 1]) === fs.realpathSync(bin);
+  } catch { return false; }
+}
+
+// With --new-session the single direct child is the process group leader.
+// Resolve it again before every signal, including escalation. Killing the
+// monitor would make a slow or ignored TERM look like a completed task.
+export function signalLinuxSession(pid, signal) {
+  if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+  try {
+    if (fs.realpathSync('/proc/' + pid + '/exe') !== fs.realpathSync('/usr/bin/bwrap')) return false;
+    const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim();
+    if (!/^\d+$/.test(children)) return false;
+    const leader = Number(children);
+    if (!Number.isSafeInteger(leader) || leader <= 1) return false;
+    // comm in /proc/PID/stat can include spaces and closing parentheses.
+    const stat = fs.readFileSync(`/proc/${leader}/stat`, 'utf8');
+    const [state, parent, group, session] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (state === 'Z' || Number(parent) !== pid || Number(group) !== leader || Number(session) !== leader) return false;
+    process.kill(-leader, signal);
+    return true;
   } catch { return false; }
 }

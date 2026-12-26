@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import childProcess, { spawnSync } from 'node:child_process';
 import { fenceProgram, fencedCommand } from '../skills/kimi/scripts/write-fence.mjs';
+import { Kap } from '../skills/kimi/scripts/kap-client.mjs';
 import { moveToTrash } from '../skills/kimi/scripts/runtime.mjs';
 
 function fixture(t) {
@@ -68,6 +69,29 @@ test('普通任务的子进程可写项目和临时目录，禁止直接写入�
   } finally {
     command.cleanup();
   }
+});
+
+test('关闭 KAP 时等待服务完成清理，确认实际进程退出', async t => {
+  const { workspace } = fixture(t);
+  process.env.KIMI_BIN = path.join(workspace, 'kimi');
+  fs.writeFileSync(process.env.KIMI_BIN, `#!/usr/bin/env node
+const fs = require('node:fs');
+process.on('SIGTERM', () => setTimeout(() => {
+  fs.writeFileSync('finished', String(process.pid));
+  process.exit(0);
+}, 150));
+fs.writeFileSync('started', String(process.pid));
+console.log(JSON.stringify({origin:'http://127.0.0.1:1',token:'local',kimi_agent_protocol_version:'1.0'}));
+setTimeout(() => process.exit(2), 8000);
+`, { mode: 0o700 });
+  const kap = new Kap({ execution: 'swarm', concurrency: 1 }, workspace);
+  kap.call = async () => ({ capabilities: { websocket: true, tasks: true, session_wait: true,
+    prompt_submit_ack: true, interactions_list: true } });
+  try { await kap.start(); } finally { await kap.close(); }
+  const actual = fs.readFileSync(path.join(workspace, 'started'), 'utf8');
+  assert.equal(fs.readFileSync(path.join(workspace, 'finished'), 'utf8'), actual);
+  assert.throws(() => process.kill(Number(actual), 0), { code: 'ESRCH' });
+  assert.equal(kap.child.exitCode, 0);
 });
 
 test('不能选择系统根目录，运行时目录不跟随被替换的符号链接', t => {

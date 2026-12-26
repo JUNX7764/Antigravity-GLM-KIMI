@@ -23,7 +23,7 @@
 
 import { fileURLToPath } from "node:url";
 import { settings, recommendation, snapshot } from "./collaboration.mjs";
-import { fencedCommand, fenceProgram, isKimiWrapper } from "./write-fence.mjs";
+import { fencedCommand, fenceProgram, isKimiWrapper, signalLinuxSession } from "./write-fence.mjs";
 import { moveToTrash } from "./runtime.mjs";
 import { checkBase, inspectBase, isTowerCopy, hasNewerTowerRun } from "./tower-workspace.mjs";
 const teamRunner=fileURLToPath(new URL('./collaboration-runner.mjs',import.meta.url));
@@ -342,6 +342,8 @@ function isKimiProcess(run, processes) {
   if (!proc || proc.pid <= 1 || proc.pgid !== run.pgid) return false;
   if (run.execution && run.execution !== 'normal') {
     if (!proc.command.endsWith(teamRunner + ' ' + run.runId)) return false;
+  } else if (run.linuxSession) {
+    if (!isKimiWrapper(proc.pid, kimiBin())) return false;
   } else if (!isKimiCliCommand(proc.command) && !isKimiWrapper(proc.pid, kimiBin())) return false;
   if (run.supervised !== false && isPidAlive(run.supervisorPid)) return proc.ppid === run.supervisorPid;
   if (!run.logFile || proc.pgid !== proc.pid) return false;
@@ -373,6 +375,7 @@ async function killTree(run, child = null, beginTimeout = null) {
     if (!child && !isKimiProcess(run, procs)) return false;
     const send = () => {
       if (!alive()) return false;
+      if (run.linuxSession) return signalLinuxSession(pid, name);
       try {
         process.kill(pgid === pid ? -pid : pid, name);
         return true;
@@ -385,6 +388,7 @@ async function killTree(run, child = null, beginTimeout = null) {
       if (saved?.status !== "running" || saved.pid !== pid || saved.startedAt !== run.startedAt || !send()) return false;
       sentAt = Date.now();
       saved.stopSignaledAt = sentAt;
+      if (name === 'SIGKILL') saved.forceStopSignaledAt = sentAt;
       saved.stopRequested = true;
       syncActiveRun(state);
       return true;
@@ -411,6 +415,7 @@ async function killTree(run, child = null, beginTimeout = null) {
       const saved = state.runs[run.runId];
       if (saved?.status === "running" && saved.stopSignaledAt === sentAt) {
         delete saved.stopSignaledAt;
+        delete saved.forceStopSignaledAt;
         saved.stopRequested = Boolean(saved.timeoutReason);
         syncActiveRun(state);
       }
@@ -960,6 +965,7 @@ async function cmdRun(options, positionals) {
       run.effortSynced = Boolean(effort && child.pid);
       run.pid = child.pid || null;
       run.pgid = child.pid || null;
+      if (!advanced && process.platform === 'linux') run.linuxSession = true;
       run.stderrFile = stderrFile;
       run.status = "running";
       Object.assign(savedRun, run);
@@ -1199,8 +1205,12 @@ async function cmdRun(options, positionals) {
       if (sentAt) {
         run.stopSignaledAt = sentAt;
         run.stopRequested = true;
+        // bwrap reports a killed CLI as 128 + SIGKILL. Exit 137 alone is
+        // insufficient: only a confirmed forced stop should override failure.
+        const forced = run.linuxSession && run.exitCode === 137 &&
+          current.runs[runId].forceStopSignaledAt === sentAt;
         // 部分 CLI 捕获 SIGTERM 后以 0 退出，正常完成的 resume_hint 仍优先。
-        if (run.status === "done" && !receivedResumeHint) {
+        if ((run.status === "done" && !receivedResumeHint) || (forced && run.status === "failed")) {
           run.status = "stopped";
           run.step = "已中断";
         }

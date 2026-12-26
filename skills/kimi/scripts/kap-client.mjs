@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { kimiBin, sameDir, isValidSessionId } from './kimi-lib.mjs';
-import { fencedCommand } from './write-fence.mjs';
+import { fencedCommand, signalLinuxSession } from './write-fence.mjs';
 import { gitEnv, branch } from './tower-workspace.mjs';
 
 export class Kap {
@@ -21,8 +21,10 @@ export class Kap {
     env.KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY = String(this.run.concurrency);
     const args = ['web', '--json', '--host', '127.0.0.1', '--port', '0'];
     const command = this.commandLine = fencedCommand(kimiBin(), args, env, this.cwd, tower ? this.run : null, profile);
+    // Keep the bwrap monitor alive until the service exits, even when the
+    // collaboration runner receives a group-wide stop during receipt draining.
     const p = this.child = spawn(command.bin, command.args,
-      { env: command.env, cwd: this.cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+      { env: command.env, cwd: this.cwd, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform === 'linux' });
     this.closed = new Promise((resolve) => {
       p.once('close', resolve);
       p.once('error', resolve);
@@ -213,13 +215,19 @@ export class Kap {
         this.resetFailed = reset?.agent?.swarm_mode !== false;
       }
     }
-    p.kill('SIGTERM');
+    const signal = name => {
+      if (process.platform !== 'linux') return p.kill(name);
+      if (signalLinuxSession(p.pid, name)) return true;
+      // A startup failure can precede setsid(). The service uses --die-with-parent.
+      return name === 'SIGKILL' && p.kill(name);
+    };
+    signal('SIGTERM');
     await Promise.race([this.closed, sleep(2200, undefined, { ref: false })]);
     if (p.exitCode === null && !p.signalCode) {
-      p.kill('SIGTERM');
+      signal('SIGTERM');
       await Promise.race([this.closed, sleep(750, undefined, { ref: false })]);
     }
-    if (p.exitCode === null && !p.signalCode) p.kill('SIGKILL');
+    if (p.exitCode === null && !p.signalCode) signal('SIGKILL');
     await this.closed;
   }
 }
