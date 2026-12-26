@@ -857,6 +857,10 @@ async function cmdRun(options, positionals) {
         ...team,
         ...(tower?{base,towerKey:previous?.towerKey||runId}:{}),
         convId: convId || null,
+        // A new CLI can finish before its PID and post-launch revision are
+        // persisted. Only a new session ID recovered from its own log can
+        // then be attached, and only if the original binding is still current.
+        bindingRevision: resumedSession ? undefined : binding?.revision,
         workspace,
         projectName: path.basename(workspace) || workspace,
         model: model.alias,
@@ -899,6 +903,7 @@ async function cmdRun(options, positionals) {
         git: { ...baseline, statusBefore: baseline.status, changedFiles: [] },
         gitFingerprint: fingerprint,
         logFile,
+        stderrFile,
         warnings,
         notices,
         stopRequested: false,
@@ -966,7 +971,6 @@ async function cmdRun(options, positionals) {
       run.pid = child.pid || null;
       run.pgid = child.pid || null;
       if (!advanced && process.platform === 'linux') run.linuxSession = true;
-      run.stderrFile = stderrFile;
       run.status = "running";
       Object.assign(savedRun, run);
       syncActiveRun(current);

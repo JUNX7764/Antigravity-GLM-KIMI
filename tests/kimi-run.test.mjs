@@ -79,7 +79,6 @@ if (process.env.FAKE_GIT_COMMIT) {
   if (process.env.FAKE_GIT_DIRTY) fs.writeFileSync('dirty.txt', 'not committed');
 }
 if (process.env.FAKE_REBIND) require('node:child_process').execFileSync(process.execPath, JSON.parse(process.env.FAKE_REBIND));
-if (process.env.FAKE_RUNNING_STATE) fs.copyFileSync(process.env.KIMI_COLLABORATOR_STATE_HOME + '/antigravity-kimi-status.json', process.env.FAKE_RUNNING_STATE);
 if (process.env.FAKE_LATE_ERROR) { process.stderr.write('warning: retrying\nerror: fixture unavailable\n'); process.exitCode = 1; return; }
 console.log(JSON.stringify({ role: 'meta', type: 'system.version', version: 'fake 1.0' }));
 console.log(JSON.stringify({ role: 'assistant', content: '已完成' }));
@@ -258,6 +257,28 @@ test('任务期间重新绑定后，旧任务完成不会改回旧模型和会�
   assert.equal(latest.lastRun.model, SUPPORTED);
 });
 
+// Record both status publications. A fast CLI can already be writing logs
+// while the last durable status is still "starting", without a PID.
+function recordLaunch(dir, snapshot) {
+  const hook = path.join(dir, 'capture.cjs');
+  fs.writeFileSync(hook, `const fs = require('node:fs');
+const rename = fs.renameSync;
+fs.renameSync = function (src, dest) {
+  const result = rename.call(this, src, dest);
+  if (dest === process.env.CAPTURE_STATUS) {
+    const data = fs.readFileSync(dest);
+    const phase = JSON.parse(data).activeRun?.status;
+    if (phase === 'starting' || phase === 'running') {
+      const name = process.env.CAPTURE_FILE + (phase === 'starting' ? '.starting' : '');
+      if (!fs.existsSync(name)) fs.writeFileSync(name, data);
+    }
+  }
+  return result;
+};`);
+  return { NODE_OPTIONS: '--require=' + JSON.stringify(hook),
+    CAPTURE_STATUS: path.join(dir, 'antigravity-kimi-status.json'), CAPTURE_FILE: snapshot };
+}
+
 test('监督结束后按日志恢复新会话，下一次派活续聊且不覆盖新绑定', () => {
   const dir = path.join(temp, 'recover-session');
   fs.mkdirSync(dir);
@@ -273,11 +294,19 @@ test('监督结束后按日志恢复新会话，下一次派活续聊且不覆�
   const bind = ['bind', ...scope, '--model', SUPPORTED];
   const status = () => run(['status', ...scope], extra).data;
   assert.equal(run(bind, extra).status, 0);
-  const first = run(['run', ...scope, '--prompt', '新开任务'], { ...extra, FAKE_RUNNING_STATE: snapshot });
+  const first = run(['run', ...scope, '--prompt', '新开任务'], { ...extra, ...recordLaunch(dir, snapshot) });
   assert.equal(first.status, 0, first.stderr);
 
   // 保留真实任务日志，重放监督进程退出前的状态；不依赖信号及后台进程的退出时序。
   const replay = () => fs.copyFileSync(snapshot, file);
+  fs.copyFileSync(snapshot + '.starting', file);
+  const early = status();
+  assert.equal(early.lastRun.status, 'done');
+  assert.equal(early.binding.sessionId, 'session_fake');
+  fs.copyFileSync(snapshot + '.starting', file);
+  const switched = run(bind, extra).data.binding;
+  assert.equal(switched.sessionId, null);
+  assert.deepEqual(status().binding, switched);
   replay();
   const recovered = status();
   assert.deepEqual(recovered.reconciled, [first.data.run.runId]);
@@ -1132,11 +1161,11 @@ test('status 能补采监督退出后落盘的 CLI 错误，但不会把普通�
   const scope = [workspace, '--conv-id', 'late-error'];
   assert.equal(run(['bind', ...scope, '--model', SUPPORTED], extra).status, 0);
   const failed = run(['run', ...scope, '--prompt', '错误夹具'], {
-    ...extra, FAKE_RUNNING_STATE: snapshot, FAKE_LATE_ERROR: '1',
+    ...extra, ...recordLaunch(dir, snapshot), FAKE_LATE_ERROR: '1',
   });
   assert.equal(failed.data.run.status, 'failed');
-  const replay = (change = {}) => {
-    const state = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+  const replay = (change = {}, source = snapshot) => {
+    const state = JSON.parse(fs.readFileSync(source, 'utf8'));
     Object.assign(state.runs[failed.data.run.runId], change);
     fs.writeFileSync(file, JSON.stringify(state));
     const result = run(['status', ...scope], extra);
@@ -1145,6 +1174,9 @@ test('status 能补采监督退出后落盘的 CLI 错误，但不会把普通�
     return result.data.lastRun;
   };
   // 日志来自真实 runner 和临时 CLI；重放监督进程最后一次持久化的运行中状态。
+  const early = replay({}, snapshot + '.starting');
+  assert.equal(early.status, 'failed');
+  assert.equal(early.cliErrorLine, 'error: fixture unavailable');
   const recovered = replay();
   assert.equal(recovered.status, 'failed');
   assert.equal(recovered.cliErrorLine, 'error: fixture unavailable');
