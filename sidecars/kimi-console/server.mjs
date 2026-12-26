@@ -1,20 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { execFile, fork, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
 import { detectEffortSupport, effortMode, reapTaskHomes } from '../../skills/kimi/scripts/effort.mjs';
+import { control, historyFor, teamData, startTeam } from './team-api.mjs';
+import { renderConsole } from './page.mjs';
+import { poolModels } from '../../skills/kimi/scripts/collaboration.mjs';
 import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
 import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
 
+const desktop = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
 const here = path.dirname(fileURLToPath(import.meta.url));
+const workerUrl = new URL('./history-worker.mjs', import.meta.url);
 const runner = path.resolve(here, '../../skills/kimi/scripts/run-kimi.mjs');
 const updater = path.resolve(here, '../../skills/kimi/scripts/update-plugin.mjs');
 let healthCache = null;
 let capabilityCache = null;
+let healthPending, capabilityPending;
 const config = () => lib.parseKimiConfig();
 const yes = (v) => v === true || v === 'true' || v === '1';
 function params(req) {
@@ -56,33 +62,64 @@ function directoryExists(dir) {
   if (!dir || !String(dir).trim()) return false;
   try { return fs.statSync(dir).isDirectory(); } catch { return false; }
 }
-function capabilities(status) {
+function cachedCapabilities(status) {
   const signature = lib.kimiBinSignature();
-  if (status.cliCapabilities?.binSignature === signature) return status.cliCapabilities;
-  if (!capabilityCache || capabilityCache.binSignature !== signature) capabilityCache = lib.getCliCapabilities({ status, timeoutMs: 5000 });
-  return capabilityCache;
+  return [status.cliCapabilities, capabilityCache].find(item =>
+    item?.binSignature === signature && typeof item.promptAcceptsPermissionFlags === 'boolean');
+}
+function probeCapabilities() {
+  // A CLI replacement invalidates both the cache and any still-running older probe.
+  const signature = lib.kimiBinSignature();
+  if (capabilityPending?.signature === signature) return capabilityPending.request;
+  // A cold probe must not queue behind a slow history scan or a Tower diff.
+  const worker = new Worker(workerUrl);
+  const request = new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('exit', () => reject(Error('CLI 能力检查提前退出')));
+    worker.once('message', ({ result, error }) => error ? reject(Error(error)) : resolve(result));
+    worker.postMessage({ type: 'capabilities' });
+  }).then(result => {
+    if (signature !== result.binSignature || signature !== lib.kimiBinSignature())
+      throw Error('检查期间 Kimi CLI 已变化，请刷新后重试。');
+    capabilityCache = result;
+    return result;
+  }).finally(() => {
+    worker.terminate().catch(() => {});
+    if (capabilityPending?.request === request) capabilityPending = null;
+  });
+  capabilityPending = { signature, request };
+  return request;
+}
+function displayOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol)) return url.origin;
+  } catch {}
+  return '';
 }
 async function options() {
+  const basic = cachedCapabilities(lib.readStatus()) || await probeCapabilities();
   const c = config();
-  const caps = await detectEffortSupport(capabilities(lib.readStatus()), c.models);
+  const caps = await detectEffortSupport(basic, c.models);
   const models = c.models.map(model => ({
-    ...model, route: lib.modelRoute(model), effortMode: effortMode(model, caps), resumeEffortMode: effortMode(model, caps, true),
+    ...model, baseUrl: displayOrigin(model.baseUrl), route: lib.modelRoute(model),
+    effortMode: effortMode(model, caps), resumeEffortMode: effortMode(model, caps, true),
     effortUnavailableReason: lib.effortIsolationReason({ config: c, version: caps.kimiVersion, effortFlag: caps.effortFlag }),
   }));
   const groups = Object.values(models.reduce((out, model) => {
     (out[model.provider] ||= { provider: model.provider, models: [] }).models.push(model);
     return out;
-  }, {}));
+  }, Object.create(null)));
   const doctorPath = path.resolve(here, '../../scripts/doctor.sh');
   const doctorCommand = `bash '${doctorPath.replace(/'/g, "'\\''")}'`;
-  return { ok: true, binSignature: caps.binSignature, doctorCommand, groups, models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
+  return { ok: true, binSignature: caps.binSignature, workerModels: poolModels(c), kapRuntime:typeof WebSocket!=="undefined", doctorCommand, groups, models, defaultModel: lib.DEFAULT_MODEL, defaultPermission: lib.DEFAULT_PERMISSION, permissions: lib.PERMISSION_MODES, thinkingEffort: c.thinkingEffort || null, warnings: c.warnings };
 }
 // One reusable worker retains bounded metadata and a short-lived listing snapshot.
 let historyWorker, historySequence = 0;
 const historyPending = new Map();
 function getHistoryWorker() {
   if (historyWorker) return historyWorker;
-  const worker = new Worker(new URL('./history-worker.mjs', import.meta.url));
+  const worker = new Worker(workerUrl);
   historyWorker = worker;
   worker.on('message', ({ id, result, error, data, status }) => {
     const pending = historyPending.get(id); if (!pending) return;
@@ -106,6 +143,25 @@ function history(type, params) {
   });
 }
 function sessions(p) { return history('list', { ...p, workspace: effectiveWorkspace(p) }); }
+
+let maintenanceCount = 0;
+async function maintenance(type, params) {
+  if (maintenanceCount >= 6) throw Error('正在处理多个协作操作，请稍后再试');
+  maintenanceCount++;
+  try {
+    return await new Promise((resolve, reject) => {
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) if (key.startsWith('ANTIGRAVITY_')) delete env[key];
+      const child = fork(new URL('./maintenance.mjs', import.meta.url), [], {
+        env, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      });
+      child.once('error', reject);
+      child.once('message', resolve);
+      child.once('close', () => reject(Error('协作操作异常退出，请刷新核对结果')));
+      child.send({ type, params });
+    });
+  } finally { maintenanceCount--; }
+}
 function requestedConvId(p) { return lib.normalizeConvId(p.convId || p.conversationId || p.conv); }
 function effectiveWorkspace(p) {
   const id = requestedConvId(p);
@@ -121,31 +177,46 @@ function reconciledStatus() {
   }
   return state;
 }
-function status(p) {
+async function status(p) {
   const hostWorkspace = lib.normalizeWorkspace(p.workspace || process.cwd());
-  const state = reconciledStatus();
+  let state = reconciledStatus();
+  let caps = cachedCapabilities(state);
+  if (!caps) {
+    caps = await probeCapabilities();
+    // The task may have ended or been stopped while the CLI was responding.
+    state = reconciledStatus();
+  }
   const wanted = requestedConvId(p);
   const binding = lib.getConversation(state, wanted);
   const dir = binding?.workspace ? lib.normalizeWorkspace(binding.workspace) : hostWorkspace;
   const matches = (r) => lib.sameDir(r.workspace, dir) && lib.belongsToConv(r, wanted);
   const runs = lib.activeRuns(state).filter(matches).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   const activeRun = runs[0] || null;
+  const operation = lib.activeOperations(state).find(op =>
+    lib.overlapsProject(op, { convId: wanted, workspace: dir }));
   const lastRun = lib.latestFinishedRun(state, matches);
   const run = activeRun || lastRun;
   const elapsedSeconds = activeRun ? Math.max(0, Math.floor((Date.now() - (activeRun.startedAt || Date.now())) / 1000)) : (run?.durationS || 0);
   let cfg = null;
   try { cfg = config(); } catch { cfg = null; }
   return { ok: true, workspace: dir, hostWorkspace, workspaceExists: directoryExists(dir), binding, defaults: lib.getWorkspaceDefault(state, dir, cfg), activeRun, lastRun, elapsedSeconds,
-    mayContinue: !activeRun && !!lastRun && !!lib.continuationTarget(state, wanted, dir, lastRun.runId),
-    cliCapabilities: capabilities(state), health: healthCache };
+    teams: historyFor(state,wanted,dir), canStartTeam: desktop, canCheckTower: true, canManageStorage: true,
+    projectOperation: operation?.action || null,
+    mayContinue: !operation && !activeRun && !!lastRun && !!lib.continuationTarget(state, wanted, dir, lastRun.runId),
+    cliCapabilities: caps, health: healthCache };
 }
-async function health() {
+function health() {
+  return healthPending ??= checkHealth().finally(() => { healthPending = null; });
+}
+async function checkHealth() {
   let c, configError = '';
   try { c = config(); } catch (e) { configError = e.message; }
-  const check = spawnSync(lib.kimiBin(), ['doctor', 'config'], { cwd: lib.cliMetadataDir(), encoding: 'utf8', timeout: 5000 });
-  const cli = !check.error && check.status === 0;
-  let local = false;
-  try { const response = await fetch('http://127.0.0.1:8001/v1/models', { signal: AbortSignal.timeout(2000) }); local = response.ok; } catch {}
+  const [cli, local] = await Promise.all([
+    execFileAsync(lib.kimiBin(), ['doctor', 'config'], { cwd: lib.cliMetadataDir(), timeout: 5000, killSignal: 'SIGKILL' })
+      .then(() => true, () => false),
+    fetch('http://127.0.0.1:8001/v1/models', { signal: AbortSignal.timeout(2000), redirect: 'error' })
+      .then(response => { response.body?.cancel().catch(() => {}); return response.ok; }, () => false),
+  ]);
   healthCache = { checkedAt: Date.now(), cli, config: !!c && cli, configError, login: 'unknown', loginNote: 'CLI 未提供只读登录态检查；配置有效不代表登录成功。', local };
   return { ok: true, ...healthCache };
 }
@@ -202,9 +273,12 @@ async function update(p) {
 
 function assertNoRunningTasks() {
   // 即便监督进程已退出，独立运行的 Kimi 仍需等待。
-  const busy = lib.activeRuns(reconciledStatus());
+  const state = reconciledStatus();
+  const operations = lib.activeOperations(state);
+  const busy = [...lib.activeRuns(state), ...operations];
   if (busy.length) {
-    const error = new Error('当前有 Kimi 任务正在运行，请等待完成或停止后再升级');
+    const error = new Error(operations.length ? '协作成果正在应用或清理，请等待完成后再升级'
+      : '当前有 Kimi 任务正在运行，请等待完成或停止后再升级');
     error.status = 409;
     error.data = { busy: busy.map((r) => ({ runId: r.runId, workspace: r.workspace })) };
     throw error;
@@ -223,8 +297,12 @@ async function updateStart(p) {
   if (!check.latestVersion) throw new Error('没有可升级的版本');
   if (!updateCheck.isVersionNewer(target, check.currentVersion)) throw new Error(`目标版本 v${target} 不高于当前版本 v${check.currentVersion || '未知'}`);
   if (target !== check.latestVersion) throw new Error('目标版本与最新版本不一致，请重新检查后再升级');
-  const downloadUrl = String(p.downloadUrl || check.downloadUrl || '').trim();
-  const sha256Url = String(p.sha256Url || check.sha256Url || '').trim();
+  // Both URLs belong to the same fresh release lookup. The UI only selects a version.
+  const downloadUrl = String(check.downloadUrl || '').trim();
+  const sha256Url = String(check.sha256Url || '').trim();
+  if ((p.downloadUrl !== undefined && p.downloadUrl !== downloadUrl) ||
+      (p.sha256Url !== undefined && p.sha256Url !== sha256Url))
+    throw new Error('下载或校验地址与最新版本资产不一致，请重新检查更新');
   if (!downloadUrl) throw new Error('缺少下载地址');
   if (!updatePlugin.isAllowedUpdateUrl(downloadUrl) || (sha256Url && !updatePlugin.isAllowedUpdateUrl(sha256Url))) throw new Error('下载地址不在允许的域名白名单内');
 
@@ -252,23 +330,16 @@ function updateStatus() {
   return { ok: true, state: updatePlugin.collapseStaleStatus(), currentVersion: currentPluginVersion() };
 }
 
-const routes = { '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/update': ['GET', update], '/api/update/start': ['POST', updateStart], '/api/update/status': ['GET', updateStatus], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/api/extend': ['POST', extend], '/api/continue': ['POST', resume], '/healthz': ['GET', () => ({ ok: true })] };
+const routes = {
+  '/api/team': ['GET', teamData],
+  '/api/team/control':['POST',control],
+  '/api/team/manage':['POST',p=>maintenance('manage', p)],
+  '/api/storage':['POST', p=>maintenance('storageSummary', p)],
+  '/api/storage/clean':['POST', p=>maintenance('cleanDetails', p)],
+  '/api/tower/check': ['POST', p => history('checkTower', p)],
+  '/api/status': ['GET', status], '/api/options': ['GET', options], '/api/sessions': ['GET', sessions], '/api/diff': ['GET', diff], '/api/session-preview': ['GET', sessionPreview], '/api/health': ['GET', health], '/api/update': ['GET', update], '/api/update/start': ['POST', updateStart], '/api/update/status': ['GET', updateStatus], '/api/bind': ['POST', bind], '/api/handoff': ['POST', handoff], '/api/stop': ['POST', stop], '/api/extend': ['POST', extend], '/api/continue': ['POST', resume], '/healthz': ['GET', () => ({ ok: true })] };
 
-// 前端拆成 index.html / console.css / console.js 三个文件，这里读模板并内联成单文件，
-// 宿主只注册 app.page('/', html)，独立调试也只需要一次 GET / 就能渲染。
-const readAsset = (name) => fs.readFileSync(path.join(here, name), 'utf8');
-const CSS_PLACEHOLDER = '/*__CONSOLE_CSS__*/';
-const JS_PLACEHOLDER = '/*__CONSOLE_JS__*/';
-const VERSION_PLACEHOLDER = '__PLUGIN_VERSION__';
-function html() {
-  const template = readAsset('index.html');
-  if (!template.includes(CSS_PLACEHOLDER) || !template.includes(JS_PLACEHOLDER)) throw new Error('前端模板缺少内联占位符');
-  // 用回调返回替换内容：直接传字符串会把 CSS/JS 里的 $&、$$ 当成替换模式转义掉
-  return template
-    .replace(CSS_PLACEHOLDER, () => readAsset('console.css'))
-    .replace(JS_PLACEHOLDER, () => readAsset('console.js'))
-    .replace(VERSION_PLACEHOLDER, () => currentPluginVersion() || '—');
-}
+function html() { return renderConsole(currentPluginVersion()); }
 // handler 抛出时把 HTTP 状态码一并带出去（例如升级被运行中任务拦截的 409）。
 // 用 httpStatus 而不是 status：正常结果里 status 是 git status 文本，不能拿来当状态码。
 async function safe(handler, p) { try { return await handler(p); } catch (e) { return { ...e.data, ok: false, error: e.message, ...(e.status ? { httpStatus: e.status } : {}), ...(e.data ? { data: e.data } : {}) }; } }
@@ -284,10 +355,11 @@ function validStandaloneRequest(req) {
 }
 
 async function start() {
-  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN && process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+  if (desktop) {
     const { SidecarApp } = await import('sidecar_sdk');
     const app = new SidecarApp();
     app.page('/', html);
+    app.api('/api/team/start',req => safe(startTeam,params(req)), 'POST');
     for (const [route, [method, handler]] of Object.entries(routes)) app.api(route, (req) => safe(handler, params(req)), method);
     await app.run(); return;
   }

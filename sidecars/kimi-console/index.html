@@ -66,6 +66,7 @@
         <button id="healthRecheck" class="btn" type="button">重新检测</button>
         <button id="copyDoctor" class="btn" type="button">复制体检命令</button>
       </div>
+      <button id="healthStorage" class="btn" type="button" hidden>协作存储</button>
     </div>
   </div>
 
@@ -120,6 +121,40 @@
           <div id="localModelWarning" class="local-note" hidden>
             <span class="grow">本地 8001 服务未响应，派活前请先启动本地服务。</span>
             <button id="localRecheck" class="btn btn-quiet" type="button">重新检测</button>
+          </div>
+          <div id="executionSelector">
+            <span class="field-label">执行模式</span>
+            <div class="segment" role="radiogroup" aria-label="执行模式">
+              <label><input type="radio" name="execution" value="normal" checked>普通</label>
+              <label><input type="radio" name="execution" value="swarm">Swarm</label>
+              <label><input type="radio" name="execution" value="tower">Tower</label>
+            </div>
+            <div id="teamOptions" class="stack" hidden>
+              <div id="towerDirectory" class="stack" hidden>
+                <div class="row between">
+                  <label class="field-label" for="towerRepo">执行目录（源码仓库）</label>
+                  <button type="button" id="towerRecheck" class="btn btn-quiet">重新检查</button>
+                </div>
+                <select id="towerRepo" aria-describedby="towerResult towerPath"></select>
+                <input id="towerCustom" aria-label="源码仓库绝对路径" placeholder="粘贴仓库路径，如 ~/Projects/app" autocomplete="off" spellcheck="false" hidden>
+                <p id="towerPath" class="hint" dir="auto"></p>
+                <p id="towerResult" class="hint" role="status"></p>
+                <p id="towerChange" class="hint" hidden>应用后，本对话将绑定到所选仓库。确认应用补丁时也会写入该仓库。</p>
+                <button type="button" id="towerNew" class="btn" hidden>改为新开独立会话</button>
+              </div>
+              <p id="modeHint" class="hint"></p>
+              <div class="team-settings">
+                <label><span id="concurrencyTitle">最大并发</span><input type="number" required min="1" max="32" value="4" id="concurrency"></label>
+                <label>Token 预算<input type="number" required min="0" max="9007199254740991" value="0" id="teamBudget"></label>
+              </div>
+              <label class="field-label" for="budgetBasis">预算统计范围</label>
+              <select id="budgetBasis"><option value="net">不含缓存读取（默认）</option><option value="total">全部 Token，含缓存读取</option></select>
+              <p class="hint">每轮单独统计，0 不限。达到后请求停止，可能超额。缺少记录时无法限额。</p>
+              <label class="field-label" for="workerModel">子任务模型偏好</label>
+              <select id="workerModel"><option value="">由 Kimi 按任务调度</option></select>
+              <p id="poolHint" class="hint"></p>
+              <label class="check-row" id="freshTowerRow" hidden><input type="checkbox" id="freshTower"> 新建副本，保留上一轮成果</label>
+            </div>
           </div>
           <div id="permissionSelector" hidden>
             <span class="field-label">权限档位</span>
@@ -182,6 +217,7 @@
       <section class="card" aria-label="实时任务状态">
         <div class="run-head">
           <h2>实时任务状态</h2>
+          <button id="startTeam" class="btn btn-primary" type="button" hidden>侧栏派活</button>
           <button id="stop" class="btn btn-danger" type="button" hidden>停止任务</button>
         </div>
         <div class="stack">
@@ -216,6 +252,16 @@
         </div>
       </section>
 
+      <section class="card" id="teamPanel" hidden>
+        <div class="run-head">
+          <h2 id="teamHeading">多 Agent 协作</h2>
+          <button id="teamStorage" class="btn btn-quiet" type="button" hidden>协作存储</button>
+        </div>
+        <div class="stack">
+          <select id="teamHistory" aria-label="协作任务历史"></select>
+          <div class="stack" id="teamBody"></div>
+        </div>
+      </section>
       <section class="card activity" aria-labelledby="activityTitle">
         <div class="activity-head">
           <h2 id="activityTitle">协作记录</h2>
@@ -301,6 +347,14 @@
     </div>
     <div id="previewBody" class="dialog-body stack"></div>
   </form>
+</dialog>
+
+<dialog id="teamDialog" class="dialog" aria-labelledby="teamDialogTitle">
+  <div class="dialog-form">
+    <div class="dialog-head"><h2 id="teamDialogTitle"></h2><button class="btn btn-quiet" id="teamClose" type="button">关闭</button></div>
+    <div class="dialog-body stack" id="teamDialogBody"></div>
+    <div class="dialog-foot" id="teamDialogFoot"></div>
+  </div>
 </dialog>
 
 <dialog id="deliveryDialog" class="dialog" aria-labelledby="deliveryTitle">

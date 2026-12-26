@@ -21,6 +21,11 @@
  * 结束后收集退出码、耗时、git status --short、git diff --stat 并写回状态文件。
  */
 
+import { fileURLToPath } from "node:url";
+import { settings, recommendation, snapshot } from "./collaboration.mjs";
+import { moveToTrash } from "./runtime.mjs";
+import { checkBase, inspectBase, isTowerCopy, hasNewerTowerRun } from "./tower-workspace.mjs";
+const teamRunner=fileURLToPath(new URL('./collaboration-runner.mjs',import.meta.url));
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -35,7 +40,9 @@ import {
   DEFAULT_MODEL,
   PERMISSION_MODES,
   activeRuns,
+  projectBusy,
   appendTaskReport,
+  attachTowerDelivery,
   continuationTarget,
   runDeadline,
   applyStderrLine,
@@ -83,9 +90,9 @@ import {
   suggestModels,
   syncActiveRun,
   syncRunBinding,
-  trashOrRemove,
   truncate,
   updateStatus,
+  workspaceEnv,
   workspaceKey,
 } from "./kimi-lib.mjs";
 
@@ -104,8 +111,9 @@ const MAX_PROMPT_BYTES = 512 * 1024;
 const CLAIM_GRACE_MS = 120000;
 const MAX_LOG_FILES = 90;
 
-const SUBCOMMANDS = new Set(["run", "status", "stop", "bind", "show-session"]);
+const SUBCOMMANDS = new Set(["run", "status", "stop", "bind", "show-session", "recommend"]);
 const VALUE_FLAGS = new Set([
+  "execution", "budget", "budget-basis", "expect-revision", "worker-model", "concurrency", "tower-run", "retry-task",
   "workspace",
   "model",
   "prompt",
@@ -135,6 +143,9 @@ const USAGE = `用法：
                   [--permission yolo|auto] [--effort <档位>] [--allow-auto] [--session <id>] [--force-resume]
                   [--new-session] [--conv-id <id>] [--allow-concurrent] [--timeout <s>] [--idle-timeout <s>]
   run-kimi.mjs run <workspace> --conv-id <id> --resume-run <任务ID>
+  run-kimi.mjs recommend --prompt <text>
+  run / bind: [--execution normal|swarm|tower] [--concurrency 1..32] [--budget tokens] [--budget-basis net|total] [--worker-model <pool-alias>]
+  run: [--tower-run <run-id>] [--run-id <run-id> --retry-task <task-id>]
   run-kimi.mjs status [<workspace>] [--conv-id <id>] [--all]
   run-kimi.mjs stop [<workspace>] [--conv-id <id>] [--run-id <id>]  (至少一个范围)
   run-kimi.mjs stop --all
@@ -245,6 +256,10 @@ function loadKimiConfig() {
   try {
     return { config: parseKimiConfig() };
   } catch (error) {
+    if (["EACCES", "EPERM"].includes(error.code)) {
+      return { config: null, fail: () => blocked("KIMI_CONFIG_PERMISSION", "当前进程没有权限读取 Kimi 配置（" + error.code + "）",
+        "请检查配置文件的读取权限。若被宿主沙箱拦截，请在交互模式中仅批准本次命令，或在桌面侧栏确认派活。无需修改 TOML。") };
+    }
     const missing = error.code === "ENOENT";
     return {
       config: null,
@@ -269,16 +284,18 @@ function kimiInstalled() {
   }
 }
 
-/** 只保留最近若干个日志文件（每次派活产生 stream 与 stderr 两个）。 */
+/** 只有普通任务日志参与轮换。用户文件、目录和链接不挤占保留名额。 */
 function pruneLogFiles() {
   const dir = paths().logsDir;
   let entries;
   try {
+    if (!fs.lstatSync(dir).isDirectory()) return;
     entries = fs
-      .readdirSync(dir)
-      .map((name) => {
-        const file = path.join(dir, name);
-        return { file, mtime: fs.statSync(file).mtimeMs };
+      .readdirSync(dir, { withFileTypes: true })
+      .filter(e => e.isFile() && /^run-[\w-]+\.(?:stream\.jsonl|stderr\.log|patches\.json)$/.test(e.name))
+      .flatMap(({ name }) => {
+        const file = path.join(dir, name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        return stat?.isFile() ? [{ file, mtime: stat.mtimeMs }] : [];
       })
       .sort((a, b) => b.mtime - a.mtime);
   } catch {
@@ -286,9 +303,9 @@ function pruneLogFiles() {
   }
   const live = activeRuns(readStatus());
   const old = entries.slice(MAX_LOG_FILES).filter(e =>
-    /^run-[\w-]+\.(?:stream\.jsonl|stderr\.log|patches\.json)$/.test(path.basename(e.file)) &&
     !live.some(r => path.basename(e.file).startsWith(r.runId + ".")));
-  if (old.length) trashOrRemove(old.map(e => e.file));
+  if (old.length && !moveToTrash(old.map(e => e.file)))
+    return '未能确认旧日志已移入废纸篓，保留未处理的日志，下次运行再试。';
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +313,11 @@ function pruneLogFiles() {
 // ---------------------------------------------------------------------------
 
 function loadPrompt(options) {
+  if (process.connected && options["expect-revision"] && !options.prompt && !options["prompt-file"]) {
+    const prompt = fs.readFileSync(0, "utf8").trim();
+    if (!prompt) throw Error("任务要求不能为空");
+    return prompt;
+  }
   const hasText = options.prompt !== undefined;
   const hasFile = options["prompt-file"] !== undefined;
   if (hasText === hasFile) throw new Error("run 需要 --prompt <text> 或 --prompt-file <path>（二选一）");
@@ -316,7 +338,7 @@ function loadPrompt(options) {
 // 还要核对 stdout 仍指向本次任务独有的日志，避免误停后来启动的同名 CLI。
 function isKimiProcess(run, processes) {
   const proc = processes.find((p) => p.pid === run.pid);
-  if (!proc || proc.pid <= 1 || proc.pgid !== run.pgid || !isKimiCliCommand(proc.command)) return false;
+  if (!proc || proc.pid <= 1 || proc.pgid !== run.pgid || !(run.execution && run.execution!=='normal' ? proc.command.endsWith(teamRunner+' '+run.runId) : isKimiCliCommand(proc.command))) return false;
   if (run.supervised !== false && isPidAlive(run.supervisorPid)) return proc.ppid === run.supervisorPid;
   if (!run.logFile || proc.pgid !== proc.pid) return false;
   try {
@@ -527,7 +549,11 @@ async function cmdRun(options, positionals) {
   const { config } = loadedConfig;
   const status = readStatus();
   const convId = normalizeConvId(options["conv-id"]);
+  const projectInUse = () => blocked('PROJECT_BUSY', '正在应用或清理协作成果', '请等待本项目操作完成后再派活。');
+  if (projectBusy(status, { workspace, convId })) return projectInUse();
   const binding = convId ? getConversation(status, convId) : null;
+  if (options["expect-revision"] !== undefined && (!binding || binding.revision !== options["expect-revision"] ||
+      !["swarm", "tower"].includes(binding.execution))) return bindingChanged();
   if (binding && !sameDir(binding.workspace, workspace)) {
     return blocked("BINDING_WORKSPACE_MISMATCH", "目标工作区与当前对话绑定的项目不同", "请使用已绑定的目录，或先在控制台切换项目。");
   }
@@ -545,6 +571,37 @@ async function cmdRun(options, positionals) {
   const total = seconds(options.timeout, 7200);
   const idle = seconds(options["idle-timeout"], 1200);
   if (![total, idle].every(Number.isFinite)) return usageError("时限需为 0–604800 的整数秒，0 表示关闭该项。");
+
+  let team;
+  try { team=settings(options, binding, config); }
+  catch (e) { return blocked("MODE_INVALID",e.message,"请重新检查协作设置。"); }
+  if (prior) team={...team,execution:prior.execution||'normal',concurrency:prior.concurrency,budget:prior.budget,budgetBasis:prior.budgetBasis || 'total',workerModel:prior.workerModel,pool:prior.pool};
+  const advanced=team.execution!=='normal', tower=team.execution==='tower';
+  if (advanced && prior && prior.pool!==settings({execution:prior.execution},binding,config).pool) return stale();
+  if (advanced && (!convId || !binding)) return blocked('BIND_REQUIRED','多 Agent 模式需要当前对话绑定','请先在控制台应用配置。');
+  if (advanced && options['allow-concurrent']) return usageError('协作任务不能跳过工作区并发检查');
+  const retrying = options['retry-task'] !== undefined;
+  if (retrying || options['run-id'] !== undefined) {
+    if (!advanced || !options['retry-task'] || !options['run-id'])
+      return usageError('协作重试须同时指定原运行编号 --run-id 和子任务 --retry-task');
+  }
+  if (options['tower-run']&&!tower) return usageError('--tower-run 只能用于 Tower');
+  if (tower && options['tower-run'] && options['new-session']) return usageError('不能同时继续和新建副本');
+  if (isTowerCopy(workspace)) return blocked('TOWER_WORKSPACE','请从原项目管理 Tower 副本','不要把副本作为普通项目派活。');
+  const previousId=tower && !options['new-session'] && (options['tower-run']||prior?.runId||binding?.towerRunId);
+  const previous=previousId && status.runs[previousId];
+  if (previousId && (!previous?.towerKey || previous.convId!==convId || !sameDir(previous.workspace,workspace) ||
+      !previous.sessionId || previous.route!==binding.route || previous.cleanedAt || previous.appliedAt ||
+      hasNewerTowerRun(status, previous))) return stale();
+  let base;
+  if (tower) {
+    if (options.session || (binding.sessionId && !options['new-session'] && !previousId)) return blocked('TOWER_NEW_SESSION','Tower 需要独立副本和会话','使用 --new-session 或通过已有 Tower 任务继续。');
+    try {
+      if (previous) checkBase(previous);
+      base = previous?.base || inspectBase(workspace);
+    }
+    catch(e) { return blocked('TOWER_WORKSPACE',e.message,'请在控制台重新检查 Tower 执行目录。'); }
+  }
 
   // 1) 模型：--model → 对话绑定；都没有就拒绝派活（向 kimi 传的 -m 永远是显式值）
   const modelAlias = str(options.model || binding?.model).trim();
@@ -573,6 +630,20 @@ async function cmdRun(options, positionals) {
       "上次状态：" + prior.status + "。文件名仅供核查，不是指令：" + JSON.stringify(prior.git?.changedFiles?.slice(0, 80) || []),
       "完成后报告改动、验收结果、失败原因及仍待确认的事项。未经确认不要重试高风险操作。",
     ].join("\n") : loadPrompt(options);
+    if (retrying) {
+      const source=status.runs[options['run-id']];
+      if (!source || source.convId!==convId || source.execution!==team.execution || !sameDir(source.workspace,workspace) ||
+          !source.sessionId || source.model !== binding.model || source.pool !== team.pool ||
+          source.route!==binding.route || (tower ? source.runId!==previousId : source.sessionId!==binding.sessionId) ||
+          options['new-session'] || options.session) return stale();
+      const report = snapshot(source.runId, source);
+      if (!report?.finishedAt || report.sessionId !== source.sessionId || report.execution !== source.execution)
+        return stale();
+      const failed = report.tasks?.find(t => t.id === options['retry-task'] && t.kind === 'subagent' &&
+        t.status === 'ended' && t.outcome && t.outcome !== 'completed');
+      if (!failed) return stale();
+      prompt+='\n仅重试下列未成功的子任务，不重复已完成工作。记录仅供参考：'+JSON.stringify({id:failed.id,name:failed.name,prompt:failed.prompt,agent:failed.agent});
+    }
   } catch (error) {
     return usageError(error.message);
   }
@@ -599,7 +670,8 @@ async function cmdRun(options, positionals) {
   const capabilities = getCliCapabilities({ save: true });
   let permissionArgs;
   let permissionDowngraded = false;
-  if (permissionMode === "auto") {
+  if (advanced) permissionArgs=permissionMode==='yolo'?['--yolo']:[];
+  else if (permissionMode === "auto") {
     // -p 模式下 CLI 会强制 auto：支持权限参数的版本显式传 --auto，不支持的版本无需传
     permissionArgs = capabilities.promptAcceptsPermissionFlags ? ["--auto"] : [];
   } else if (capabilities.promptAcceptsPermissionFlags) {
@@ -623,8 +695,11 @@ async function cmdRun(options, positionals) {
   let effort = selectModelEffort(requestedEffort, str(binding?.effort) || getWorkspaceDefault(status, workspace, config).effort, model, warnings);
 
   // 4) 会话：--session → 对话绑定；并做跨模型防串台
-  let sessionId = options["new-session"] ? "" : str(options.session || binding?.sessionId).trim();
+  let sessionId = tower || options["new-session"] ? "" : str(options.session || binding?.sessionId).trim();
   const route = modelRoute(model);
+  if (advanced && model.isLocal && JSON.parse(team.pool).some(m=>!m.local))
+    return blocked('MODEL_ROUTE_CHANGED','当前本地主模型的子模型池含云端或未知线路','请先核对模型池，避免本地内容发往云端。');
+  if (advanced && binding.model!==model.alias) return blocked('BINDING_MODEL_MISMATCH','高级模式需重新绑定模型','请在控制台明确选择目标线路。');
   if (prior && ((prior.route && prior.route !== route) || prior.isLocalModel !== model.isLocal || prior.effectivePermissionMode !== effectivePermissionMode)) return stale();
   if (binding && model.alias === binding.model && binding.route !== route) return routeChanged();
   if (binding && model.alias !== binding.model && !options["new-session"]) {
@@ -645,7 +720,7 @@ async function cmdRun(options, positionals) {
     historyDir = findSessionDir(sessionId);
     initialHistory = historySignature(historyDir);
     const compat = checkSessionModelCompat(historyDir, model.alias, config);
-    if (continuing && !compat.ok) return stale();
+    if ((continuing || retrying) && !compat.ok) return stale();
     if (compat.ok) {
       resumedSession = true;
       useApproval = approvedResume;
@@ -659,7 +734,8 @@ async function cmdRun(options, positionals) {
     }
   }
 
-  const plan = await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId: resumedSession ? sessionId : "", warnings });
+  if (previous) {sessionId=previous.sessionId;resumedSession=true;historyDir=findSessionDir(sessionId);initialHistory=historySignature(historyDir);}
+  const plan = advanced ? {effort,mode:'kap'} : await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId: resumedSession ? sessionId : "", warnings });
   if (plan.error) return plan.error;
   if (prior && (prior.effort || null) !== plan.effort) return stale();
   effort = plan.effort;
@@ -699,13 +775,16 @@ async function cmdRun(options, positionals) {
   if (taskHome) process.once("exit", cleanup);
 
   // 7) 登记任务；在锁内再核对一次，避免两个派活同时通过第 5 步
-  pruneLogFiles();
+  const logWarning = pruneLogFiles();
+  if (logWarning) warnings.push(logWarning);
   const runId = makeRunId();
   const startedAt = Date.now();
   const logFile = path.join(paths().logsDir, `${runId}.stream.jsonl`);
   const stderrFile = path.join(paths().logsDir, `${runId}.stderr.log`);
   // 两次加锁之间允许停止、解除绑定或切换配置。锁内只核对状态和本地配置，不调用 CLI。
   const launchGuard = (current) => {
+    if (projectBusy(current, { workspace, convId, base, towerKey: previous?.towerKey }))
+      return projectInUse;
     const update = readUpdateStatus();
     if (update.stage === "installing" && isUpdateRunning(update)) {
       return () => blocked("UPDATE_IN_PROGRESS", "插件正在安装或回滚", "请等待升级结束后再派活。");
@@ -726,9 +805,17 @@ async function cmdRun(options, positionals) {
       if (reject) return { reject };
       if (continuing && !continuationTarget(current, convId, workspace, prior.runId)) return { reject: stale };
       const now = Date.now();
+      const active = activeRuns(current);
+      const protectedRun = active.find((item) =>
+        (advanced || (item.execution && item.execution !== "normal")) &&
+        (isSameWorkspace(item.workspace, workspace) || (base && item.base?.common === base.common) ||
+          (item.convId && item.convId === convId)));
+      if (protectedRun) return { rival: protectedRun };
+      if (previous && (current.runs[previousId]?.cleanedAt || current.runs[previousId]?.appliedAt ||
+          hasNewerTowerRun(current, previous))) return { reject: stale };
       const rival = options["allow-concurrent"]
         ? null
-        : activeRuns(current).find(
+        : active.find(
             (item) =>
               isSameWorkspace(item.workspace, workspace) &&
               // Kimi 尚未启动的短时间内也算占用：进程还没起来，无法用 PID 判断存活
@@ -737,6 +824,8 @@ async function cmdRun(options, positionals) {
       if (rival) return { rival };
       run = {
         runId,
+        ...team,
+        ...(tower?{base,towerKey:previous?.towerKey||runId}:{}),
         convId: convId || null,
         workspace,
         projectName: path.basename(workspace) || workspace,
@@ -747,7 +836,7 @@ async function cmdRun(options, positionals) {
         permissionMode,
         effectivePermissionMode,
         permissionDowngraded,
-        permissionNote: capabilities.note,
+        permissionNote: advanced ? null : capabilities.note,
         effort,
         effortSynced: false,
         effortMode: plan.mode,
@@ -802,8 +891,10 @@ async function cmdRun(options, positionals) {
   }
 
   // 原生环境变量仅影响子进程；普通任务也不能继承父进程的意外档位。
-  const childEnv = { ...process.env };
+  const childEnv = workspaceEnv();
   delete childEnv.KIMI_MODEL_THINKING_EFFORT;
+  childEnv.KIMI_CODE_SWARM='0';
+  childEnv.KIMI_CODE_EXPERIMENTAL_TOWER='0';
   if (plan.mode === "env") childEnv.KIMI_MODEL_THINKING_EFFORT = effort;
   if (taskHome) childEnv.KIMI_CODE_HOME = taskHome.dir;
   const args = [];
@@ -841,7 +932,7 @@ async function cmdRun(options, positionals) {
         syncActiveRun(current);
         return;
       }
-      child = spawn(kimiBin(), args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: childEnv });
+      child = advanced ? spawn(process.execPath,[teamRunner,runId],{cwd:workspace,detached:true,stdio:['pipe',outFd,errFd],env:childEnv}) : spawn(kimiBin(), args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: childEnv });
       if (taskHome && child.pid) {
         try { taskHome.mark(child.pid); }
         catch { warnings.push("无法更新独立配置的进程记录，任务结束时将尝试清理。"); }
@@ -873,6 +964,14 @@ async function cmdRun(options, positionals) {
     return emit({ ok: false, subcommand: "run", run: publicRun(run), hint: "启动前已停止，未派活。" }, EXIT_RUN_FAILED);
   }
 
+  if (advanced && child?.stdin) {
+    child.stdin.on('error',()=>{});
+    child.stdin.end(JSON.stringify({run,prompt,binSignature:capabilities.binSignature}));
+    // A sidecar launch is acknowledged only after the real supervisor claimed this binding.
+    if (options["expect-revision"] && process.connected && child.pid) {
+      process.send({ runId: run.runId }, () => { if (process.connected) process.disconnect(); });
+    }
+  }
   // 进度解读与落盘：事件只置脏标记，最多每 400ms 原子写一次状态文件
   const progress = createRunProgress();
   const outReader = openTail(logFile);
@@ -889,6 +988,7 @@ async function cmdRun(options, positionals) {
     run.cliErrorLine = progress.cliErrorLine;
     run.intercepted = progress.intercepted;
     run.interceptions = progress.interceptions;
+    if (progress.team) run.team=progress.team;
     run.steps = progress.steps;
     run.step = progress.step;
     run.logs = progress.logs;
@@ -954,6 +1054,7 @@ async function cmdRun(options, positionals) {
       run.lastActivityAt = Date.now();
       run.idleGraceMs = 0;
     }
+    if (event?.type==='team.progress' && event.activity>run.lastActivityAt) run.lastActivityAt=event.activity;
     if (event?.type === "session.resume_hint" && event.session_id) receivedResumeHint = true;
     applyStreamEvent(progress, event);
     return true;
@@ -1054,6 +1155,7 @@ async function cmdRun(options, positionals) {
   run.exitCode = outcome.code;
   run.signal = outcome.signal || null;
   run.git = summarizeRunGit(workspace, baseline, after, fingerprint);
+  if (run.git.statusUnavailable) run.warnings.push("无法完整读取 Git 状态，本次文件改动未统计。");
   try { storeRunPatches(run, beforeImages); }
   catch { run.warnings.push("本轮补丁未能保存，仅提供改动清单。"); }
   run.active = false;
@@ -1065,6 +1167,11 @@ async function cmdRun(options, positionals) {
   else run.status = "failed";
   run.step = { done: "已完成", failed: "失败", stopped: "已中断", timeout: "超时中断" }[run.status];
   if (run.status === "timeout") run.step = run.timeoutReason === "idle" ? "长时间未收到新进展" : "达到总时限";
+  if (advanced) {
+    const report = snapshot(runId, run);
+    if (tower) attachTowerDelivery(run, report);
+    if (report?.error) run.warnings.push(report.error);
+  }
   appendTaskReport(run);
   if (run.intercepted) {
     run.warnings.push(`有 ${run.interceptions.length} 次工具调用被权限策略拦截（当前生效 ${run.effectivePermissionMode}）：${run.interceptions[0].message}`);
@@ -1220,13 +1327,18 @@ async function cmdBind(options, positionals) {
     return approvalChanged();
   }
 
+  const busy = (s, workspace) => projectBusy(s, { convId, workspace }) ||
+    activeRuns(s).some(r => r.convId === convId && r.execution && r.execution !== 'normal');
+  const busyError=()=>blocked('TEAM_BUSY','协作任务或项目操作仍在进行','请等待结束后再更改绑定。');
   // 解除绑定：「仅用 Antigravity」「结束协同」
   if (options.clear || options.mode === "antigravity-only") {
+    if (busy(readStatus(), current?.workspace)) return busyError();
     if (!current) {
       return emit({ ok: true, subcommand: "bind", convId, cleared: false, mode: "antigravity-only", message: "当前对话没有 Kimi 绑定，无需解除" }, EXIT_OK);
     }
     if (!updateStatus((status) => {
       if (!sameBinding(current, getConversation(status, convId))) return false;
+      if (busy(status, current?.workspace)) return false;
       clearConversation(status, convId);
       return true;
     })) return bindingChanged();
@@ -1238,7 +1350,7 @@ async function cmdBind(options, positionals) {
   const { config } = loadedConfig;
 
   // 不带任何绑定参数：仅查询
-  if (!positionals.length && !options.workspace && !options.model && !options.session && !options.permission && !options.effort) {
+  if (!positionals.length && !options.workspace && !options.model && !options.session && !options.permission && !options.effort && !options.execution && !options.concurrency && !options.budget && !options['budget-basis'] && !options['worker-model']) {
     return emit(
       {
         ok: true,
@@ -1266,6 +1378,14 @@ async function cmdBind(options, positionals) {
   const route = modelRoute(model);
   if (expectedRoute !== undefined && expectedRoute !== route) return routeChanged();
   const sameProject = current && sameDir(current.workspace, workspace);
+  let team;
+  try { team=settings({...options,rebind:true},sameProject?current:null,config); }
+  catch (e) { return blocked('MODE_INVALID',e.message,'请核对协作设置。'); }
+  if (isTowerCopy(workspace)) return blocked('TOWER_WORKSPACE','请从原项目管理 Tower 副本','请选择原项目。');
+  if (team.execution==='tower' && options.session) return blocked('TOWER_NEW_SESSION','Tower 需要独立会话','请选择新开会话。');
+  if (team.execution==='tower') {
+    try {inspectBase(workspace);} catch(e) {return blocked('TOWER_WORKSPACE',e.message,'请在控制台重新检查 Tower 执行目录。');}
+  }
   const permissionMode = str(options.permission || (sameProject && current.permissionMode) || defaults.permissionMode);
   if (!PERMISSION_MODES.includes(permissionMode)) return blocked("PERMISSION_INVALID", `权限档位只能是 yolo 或 auto，收到「${permissionMode}」`, "改为 --permission yolo 或 --permission auto。");
 
@@ -1314,14 +1434,15 @@ async function cmdBind(options, positionals) {
 
   const warnings = [];
   const capabilities = getCliCapabilities({ save: true });
-  const plan = await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId, warnings: effortWarnings });
+  const plan = team.execution!=='normal' ? {effort} : await chooseEffort({ config, model, capabilities, effort, requestedEffort, sessionId, warnings: effortWarnings });
   if (plan.error) return plan.error;
   effort = plan.effort;
-  if (permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
+  if (team.execution==='normal' && permissionMode === "yolo" && !capabilities.promptAcceptsPermissionFlags) {
     warnings.push(`当前 Kimi CLI ${capabilities.kimiVersion || ""} 的 -p 模式不支持 --yolo：按此档位派活会被拦截，需经用户确认后改用 auto`);
   }
   warnings.push(...effortWarnings);
   const result = updateStatus((status) => {
+    if (busy(status, workspace)) return {reject:busyError};
     const latest = getConversation(status, convId);
     if (!sameBinding(current, latest)) return { reject: bindingChanged };
     const fresh = getWorkspaceDefault(status, workspace, config);
@@ -1342,6 +1463,8 @@ async function cmdBind(options, positionals) {
       permissionMode,
       effort: effort || null,
       mode: "kimi",
+      ...team,
+      towerRunId:team.execution==='tower' && sameProject && current.route===route && !options['new-session'] ? current.towerRunId||null : null,
       route,
       sessionId: sessionId || null,
       sessionTitle: sessionTitle || null,
@@ -1457,6 +1580,7 @@ async function main(argv) {
   }
   try {
     switch (subcommand) {
+      case 'recommend':return emit({ok:true,...recommendation(loadPrompt(options))},0);
       case "run":
         return await cmdRun(options, positionals);
       case "status":

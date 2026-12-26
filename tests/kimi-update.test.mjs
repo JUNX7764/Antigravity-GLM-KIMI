@@ -297,31 +297,31 @@ test('checkForUpdate：releases 与 tags 都查，取两者中最高的正式版
   resetState();
   const env = testEnv();
   mockState.releases = [
-    { tag_name: 'v0.2.0', draft: true },
-    { tag_name: 'v0.5.0', prerelease: true },
-    { tag_name: 'v0.2.0', body: '正式版说明', html_url: `${mockBase}/${REPO}/releases/tag/v0.2.0` },
+    { tag_name: 'v90.2.0', draft: true },
+    { tag_name: 'v90.5.0', prerelease: true },
+    { tag_name: 'v90.2.0', body: '正式版说明', html_url: `${mockBase}/${REPO}/releases/tag/v90.2.0` },
   ];
   const release = await check.checkForUpdate({ env, stateHome, force: true });
   assert.equal(release.ok, true);
   assert.equal(release.error, '');
   assert.equal(release.currentVersion, CURRENT);
-  assert.equal(release.latestVersion, '0.2.0');
+  assert.equal(release.latestVersion, '90.2.0');
   assert.equal(release.source, 'release');
   assert.equal(release.hasUpdate, true);
   assert.equal(release.notes, '正式版说明');
-  assert.equal(release.downloadUrl, `${mockBase}/${REPO}/archive/refs/tags/v0.2.0.tar.gz`);
+  assert.equal(release.downloadUrl, `${mockBase}/${REPO}/archive/refs/tags/v90.2.0.tar.gz`);
 
   // 没有正式 Release：只剩 tags 可用
   resetState();
   mockState.releases = [];
-  mockState.tags = [{ name: 'v0.1.0' }, { name: 'v0.4.0' }, { name: 'v0.9.0-rc.1' }];
+  mockState.tags = [{ name: 'v0.1.0' }, { name: 'v90.4.0' }, { name: 'v90.9.0-rc.1' }];
   const tag = await check.checkForUpdate({ env, stateHome, force: true });
   assert.equal(tag.source, 'tag');
-  assert.equal(tag.latestVersion, '0.4.0');
+  assert.equal(tag.latestVersion, '90.4.0');
   assert.equal(tag.hasUpdate, true);
   assert.equal(tag.notes, '');
-  assert.equal(tag.releaseUrl, `${mockBase}/${REPO}/releases/tag/v0.4.0`);
-  assert.equal(tag.downloadUrl, `${mockBase}/${REPO}/archive/refs/tags/v0.4.0.tar.gz`);
+  assert.equal(tag.releaseUrl, `${mockBase}/${REPO}/releases/tag/v90.4.0`);
+  assert.equal(tag.downloadUrl, `${mockBase}/${REPO}/archive/refs/tags/v90.4.0.tar.gz`);
   assert.deepEqual(new Set(mockState.hits.map((hit) => hit.split('?')[0])), new Set([`/repos/${REPO}/releases`, `/repos/${REPO}/tags`]), '两个数据源都要查');
 
   // 版本不高于当前：hasUpdate 为 false
@@ -371,17 +371,17 @@ test('resolveLatest：旧 Release 之后又推了更新的 Tag 时必须选 Tag�
   const newer = await check.checkForUpdate({ env, stateHome, force: true });
   assert.equal(newer.latestVersion, '0.1.1', 'Tag 严格更高时必须选 Tag');
   assert.equal(newer.source, 'tag');
-  assert.equal(newer.hasUpdate, false, '0.1.1 与当前版本相同，不算更新');
+  assert.equal(newer.hasUpdate, false, '0.1.1 不高于当前版本，不算更新');
   assert.equal(newer.downloadUrl, `${mockBase}/${REPO}/archive/refs/tags/v0.1.1.tar.gz`);
 
   // 换成高于当前的 tag：同样选 tag，且没有更新说明
-  mockState.tags = [{ name: 'v0.1.0' }, { name: 'v0.3.0' }];
+  mockState.tags = [{ name: 'v0.1.0' }, { name: 'v90.3.0' }];
   const upgraded = await check.checkForUpdate({ env, stateHome, force: true });
-  assert.equal(upgraded.latestVersion, '0.3.0');
+  assert.equal(upgraded.latestVersion, '90.3.0');
   assert.equal(upgraded.source, 'tag');
   assert.equal(upgraded.hasUpdate, true);
   assert.equal(upgraded.notes, '');
-  assert.equal(upgraded.releaseUrl, `${mockBase}/${REPO}/releases/tag/v0.3.0`);
+  assert.equal(upgraded.releaseUrl, `${mockBase}/${REPO}/releases/tag/v90.3.0`);
 });
 
 test('resolveLatest：Tag 不高于 Release 时保留 Release（说明与 sha256）；单个数据源失败时降级', async () => {
@@ -626,10 +626,12 @@ test('下载期间有任务抢先登记时拒绝安装，任务结束后可重�
 test('不能确认任务状态时保留安装目录，避免将损坏的文件当成空闲', async () => {
   resetState();
   seedOldInstall();
-  fs.writeFileSync(path.join(stateHome, 'antigravity-kimi-status.json'), '{"runs":');
-  const result = await plugin.runUpdate({ env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
-  assert.equal(result.status, 'failed');
-  assert.match(result.error, /无法确认当前 Kimi 任务状态/);
+  for (const raw of ['{"runs":', '{"runs":{"run-broken":null}}', '{"schemaVersion":99,"runs":{}}']) {
+    fs.writeFileSync(path.join(stateHome, 'antigravity-kimi-status.json'), raw);
+    const result = await plugin.runUpdate({ env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: `${mockBase}/download/plugin.tar.gz` });
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /无法确认当前 Kimi 任务状态/);
+  }
   assert.deepEqual(mockState.hits, []);
   assert.deepEqual(agyCalls(), []);
   assert.equal(JSON.parse(installMarker()).version, CURRENT);
@@ -982,4 +984,53 @@ test('控制台页面模板带版本号按钮与更新弹窗，且不改动 plug
   assert.ok(html.includes(`v${CURRENT}`), '顶栏按钮显示真实版本号');
   assert.doesNotMatch(html, /__PLUGIN_VERSION__/, '版本占位符必须被服务端替换掉');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8')).version, CURRENT);
+});
+
+test('控制台升级只能使用刚查到的版本资产和校验文件', async () => {
+  resetState();
+  mockState.releases = [{ tag_name: 'v' + TARGET, body: '本轮版本' }];
+  for (const key of ['downloadUrl', 'sha256Url']) {
+    const response = await api('/api/update/start', { targetVersion: TARGET, [key]: mockBase + '/unrelated' });
+    assert.equal(response.status, 400);
+    assert.match(response.data.error, /版本资产/);
+    assert.equal(plugin.readUpdateStatus(stateHome).status, 'idle');
+  }
+});
+
+test('下载过程中出现其他安装或原插件变化时，禁止覆盖新版及回滚到旧状态', async () => {
+  for (const existed of [false, true]) {
+    resetState();
+    if (existed) seedOldInstall();
+    const archive = buildArchive(TARGET);
+    const result = await plugin.runUpdate({
+      env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: mockBase + '/download/plugin.tar.gz',
+      fetchImpl: async () => {
+        fs.mkdirSync(installDir, { recursive: true });
+        fs.writeFileSync(path.join(installDir, 'plugin.json'), JSON.stringify({ name: 'kimi-collaborator', version: '1.0.0' }));
+        fs.writeFileSync(path.join(installDir, 'new-marker'), 'keep');
+        return new Response(archive);
+      },
+    });
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /安装目录已变化/);
+    assert.equal(fs.readFileSync(path.join(installDir, 'new-marker'), 'utf8'), 'keep');
+    assert(!agyCalls().some(args => args.includes('install')));
+  }
+});
+
+test('更新包重定向每跳重新校验，跨出允许范围时不发出下一次请求', async () => {
+  resetState();
+  seedOldInstall();
+  const calls = [];
+  const result = await plugin.runUpdate({
+    env: testEnv(), stateHome, targetVersion: TARGET, downloadUrl: mockBase + '/start',
+    fetchImpl: async (url, options) => {
+      calls.push([String(url), options.redirect]);
+      return Response.redirect(calls.length === 1 ? mockBase + '/next' : 'https://other.invalid/test');
+    },
+  });
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /跳转/);
+  assert.deepEqual(calls, [[mockBase + '/start', 'manual'], [mockBase + '/next', 'manual']]);
+  assert.equal(agyCalls().length, 0);
 });

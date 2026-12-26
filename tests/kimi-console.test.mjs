@@ -406,8 +406,8 @@ test('任务播报区分未统计、Git 零改动和旧记录中的文件清单'
   const dir = fs.mkdtempSync(path.join(temp, 'banner-'));
   const hook = path.join(root, 'skills/kimi/scripts/telemetry-hook.mjs');
   const convId = 'conv-git-report';
-  const banner = (runId, git) => {
-    const lastRun = { runId, convId, status: 'done', finishedAt: Date.now(), git };
+  const banner = (runId, git, extra = {}) => {
+    const lastRun = { runId, convId, status: 'done', finishedAt: Date.now(), git, ...extra };
     fs.writeFileSync(path.join(dir, 'antigravity-kimi-status.json'), JSON.stringify({ lastRun }));
     const result = spawnSync(process.execPath, [hook], {
       env: { ...env, KIMI_COLLABORATOR_STATE_HOME: dir }, encoding: 'utf8',
@@ -419,6 +419,11 @@ test('任务播报区分未统计、Git 零改动和旧记录中的文件清单'
   assert.match(banner('plain', { isRepo: false, changedFiles: [] }), /未统计文件改动/);
   assert.match(banner('missing', undefined), /未统计文件改动/);
   assert.match(banner('clean', { isRepo: true, changedFiles: [] }), /无文件改动/);
+  const tower = { execution: 'tower', towerKey: 'run-a', delivery: { files: ['a', 'b'], blocked: false } };
+  const pending = banner('tower', { isRepo: true, changedFiles: [] }, tower);
+  assert.match(pending, /副本.*2 个文件.*等待验收/);
+  assert.doesNotMatch(pending, /无文件改动/);
+  assert.match(banner('tower-applied', {}, { ...tower, appliedAt: Date.now() }), /已应用/);
   assert.match(banner('legacy', { changedFiles: ['a', 'b'] }), /2 个文件改动/);
 });
 
@@ -1015,6 +1020,152 @@ async function consolePage(t, id) {
 }
 const browserOnly = { skip: !(process.env.PLAYWRIGHT_CORE && process.env.CHROME_PATH) };
 
+test('旧后台没有内联协作脚本时显示重载提示，不留一个卡在加载中的空壳', browserOnly, async t => {
+  const page = await consolePage(t, 'old-layout');
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const script = fs.readFileSync(path.join(root, 'sidecars/kimi-console/team.js'), 'utf8');
+  const body = await (await fetch(base)).text();
+  assert.ok(body.includes(script));
+  await page.route(base, route => route.fulfill({ contentType: 'text/html; charset=utf-8',
+    body: body.replace(script, '/*__TEAM__*/') }));
+  await page.goto(base);
+  assert.match(await page.locator('main').innerText(), /重载插件/);
+  assert.equal(await page.locator('button:visible:enabled').count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test('Git 读取失败时改动页保留错误原因，重新读取成功后清除', browserOnly, async t => {
+  const page = await consolePage(t, 'diff-error');
+  let failed = true;
+  await page.route('**/api/diff?**', route => route.fulfill({ json: failed
+    ? { ok: false, error: 'Git 状态读取超时' }
+    : { ok: true, isRepo: true, files: [] } }));
+  await page.goto(base);
+  await page.click('#tab-diff');
+  await page.waitForFunction(() => document.getElementById('notice').textContent.includes('Git 状态读取超时'));
+  await page.click('#noticeClose');
+  assert.match(await page.innerText('#diff'), /Git 状态读取超时/);
+  assert.doesNotMatch(await page.innerText('#diffSummary'), /暂无改动|0 个文件/);
+  failed = false;
+  await page.click('#diffRefresh');
+  await page.waitForFunction(() => document.getElementById('diffSummary').textContent.includes('0 个文件'));
+  assert.equal(await page.innerText('#diff'), '暂无改动');
+});
+
+function sourceRepo(name) {
+  const dir = path.join(temp, name);
+  fs.mkdirSync(dir);
+  for (const args of [['init', '-q', '-b', 'main'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base', '--allow-empty']]) {
+    const result = spawnSync('git', args, { cwd: dir, env });
+    assert.equal(result.status, 0, String(result.stderr));
+  }
+  return dir;
+}
+
+test('Tower 检查只读，子目录给出根目录，拒绝相对路径和隔离副本，绑定时复核', async () => {
+  const repo = sourceRepo('tower-api');
+  const sub = path.join(repo, 'src');
+  fs.mkdirSync(sub);
+  const check = async workspace => (await api('/api/tower/check', { workspace })).data;
+  assert.equal((await check('relative')).ok, false);
+  assert.equal((await check('')).ok, false);
+  assert.match((await check(path.join(temp, 'gone'))).reason, /不存在/);
+  const copy = path.join(state, 'antigravity-tower', 'run-repo');
+  fs.mkdirSync(copy, { recursive: true });
+  assert.match((await check(copy)).reason, /隔离副本/);
+  assert.deepEqual((await check(sub)).candidates, [repo]);
+  const checked = await check(repo);
+  assert.equal(checked.ready, true);
+  const changed = await api('/api/bind', params(repo, { execution: 'tower', convId: 'conv-block-tower',
+    towerBase: { ref: 'different-branch', head: checked.head } }));
+  assert.equal(changed.data.blocked?.code, 'TOWER_WORKSPACE');
+  assert.match(changed.data.error, /分支或提交已变化/);
+  fs.writeFileSync(path.join(repo, 'draft'), 'keep');
+  const result = await api('/api/bind', params(repo, { execution: 'tower', convId: 'conv-block-tower' }));
+  assert.equal(result.data.blocked.code, 'TOWER_WORKSPACE');
+  assert.match(result.data.error, /未提交/);
+  assert.equal(fs.readFileSync(path.join(repo, 'draft'), 'utf8'), 'keep');
+  assert.ok(!(await api(statusQuery('conv-block-tower'))).data.binding);
+});
+
+test('Tower 在文档项目提前提示，选择同级源码库后才绑定，刷新保留并支持还原', browserOnly, async t => {
+  const repo = sourceRepo('源码 fork');
+  writeState(s => { s.workspaceDefaults[repo] = { model, permissionMode: 'yolo' }; });
+  const page = await consolePage(t, 'tower-choice');
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(base);
+  await page.waitForSelector('#apply:enabled');
+  await page.evaluate(() => { window.sidecar.agent.sendMessage = async text => { window.sent = text; }; });
+  await page.locator('#executionSelector label').filter({hasText:'Tower'}).click();
+  await page.waitForSelector('#towerResult[data-tone=bad]');
+  assert.match(await page.textContent('#towerResult'), /不是 Git 工作区|仓库根目录/);
+  assert.equal(await page.isDisabled('#apply'), true);
+  assert.equal(fs.existsSync(path.join(current, '.git')), false);
+  if (process.env.TOWER_SHOT) await page.locator('#towerDirectory').screenshot({path: process.env.TOWER_SHOT + '-before.png'});
+  await page.selectOption('#towerRepo', repo);
+  await page.waitForSelector('#apply:enabled');
+  assert.equal(await page.textContent('#towerPath'), repo);
+  assert.match(await page.textContent('#towerResult'), /可用 · main/);
+  assert.equal(await page.isVisible('#towerChange'), true);
+  assert.equal(await page.inputValue('[name=permission]:checked'), 'yolo');
+  assert.ok(!(await api(statusQuery('conv-tower-choice'))).data.binding);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  if (process.env.TOWER_SHOT) await page.locator('#towerDirectory').screenshot({path: process.env.TOWER_SHOT + '-after.png'});
+  await page.click('#apply');
+  await page.waitForFunction(dir => window.sent?.includes('路径：' + dir) && window.sent.includes('执行模式：tower'), repo);
+  const { binding, hostWorkspace, workspace } = (await api(statusQuery('conv-tower-choice'))).data;
+  assert.equal(hostWorkspace, current);
+  assert.equal(binding.workspace, repo);
+  assert.equal(workspace, repo);
+  assert.equal(binding.execution, 'tower');
+  assert.equal(binding.permissionMode, 'yolo');
+  assert.ok(!binding.sessionId && !binding.towerRunId);
+  await page.reload();
+  await page.waitForSelector('#towerResult[data-tone=ok]');
+  assert.equal(await page.inputValue('#towerRepo'), repo);
+  await page.selectOption('#towerRepo', current);
+  await page.waitForSelector('#towerResult[data-tone=bad]');
+  await page.click('#revertDraft');
+  await page.waitForSelector('#towerResult[data-tone=ok]');
+  assert.equal(await page.inputValue('#towerRepo'), repo);
+  assert.deepEqual(errors, []);
+});
+
+test('Tower 自填路径丢弃迟到结果，切回普通模式不带入草稿路径', browserOnly, async t => {
+  const repo = sourceRepo('tower-manual');
+  const page = await consolePage(t, 'tower-race');
+  await page.goto(base);
+  await page.waitForSelector('#apply:enabled');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/tower/check', async route => {
+    if (route.request().postDataJSON().workspace !== current) return route.continue();
+    await gate;
+    await route.fulfill({ json: { ok:true, ready:false, candidates:[], workspace:current, reason:'迟到结果' } });
+  });
+  const first = page.waitForRequest('**/api/tower/check');
+  await page.locator('#executionSelector label').filter({hasText:'Tower'}).click();
+  await first;
+  await page.selectOption('#towerRepo', '');
+  await page.fill('#towerCustom', repo);
+  assert.equal(await page.isDisabled('#apply'), true);
+  await page.waitForSelector('#towerResult[data-tone=ok]');
+  const late = page.waitForResponse(r => r.url().endsWith('/api/tower/check'));
+  release();
+  await (await late).finished();
+  assert.equal(await page.textContent('#towerPath'), repo);
+  await page.fill('#towerCustom', 'relative');
+  assert.equal(await page.isDisabled('#apply'), true);
+  await page.waitForSelector('#towerResult[data-tone=bad]');
+  await page.locator('#executionSelector label').filter({hasText:'普通'}).click();
+  await page.click('#apply');
+  await page.waitForFunction(() => document.querySelector('#lock').textContent === '已锁定');
+  assert.equal((await api(statusQuery('conv-tower-race'))).data.binding.workspace, current);
+});
+
 test('任务状态卡不把非 Git 的占位空数组显示为零改动', browserOnly, async (t) => {
   const page = await consolePage(t, 'git-count');
   let git;
@@ -1228,6 +1379,44 @@ test('历史分页保留首屏外选择，wire 和配置变化使元信息失效
     fs.writeFileSync(index, '{"deleted":true}\n');
   }
 });
+
+// The fake CLI waits until the stop handler has replied or a hard timeout expires.
+for (const [name, command, route] of [['环境体检', 'doctor', '/api/health'], ['CLI 能力探测', '--version', '/api/options']]) {
+  test(`耗时的${name}不阻塞停止操作，并发请求复用一次探测`, async (t) => {
+    const file = env.KIMI_BIN, original = fs.readFileSync(file, 'utf8');
+    const marker = path.join(temp, 'hold-' + command);
+    const pause = `
+if (process.argv[2] === ${JSON.stringify(command)}) {
+  const key = ${JSON.stringify(marker)};
+  fs.appendFileSync(key, '1');
+  const end = Date.now() + 2500;
+  while (!fs.existsSync(key + '.release') && Date.now() < end)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+}
+`;
+    fs.writeFileSync(file, original.replace("const fs = require('fs');", s => s + pause));
+    if (command === 'doctor') await api('/api/options');
+    const checks = [api(route), api(route)];
+    let elapsed;
+    try {
+      for (let n = 0; n < 250 && !fs.existsSync(marker); n++) await wait(10);
+      assert.ok(fs.existsSync(marker), name + ' 未执行');
+      const start = Date.now();
+      const stopped = await api('/api/stop', { workspace: current, convId: 'conv-slow-probe' });
+      assert.equal(stopped.status, 200);
+      if (command === 'doctor') assert.equal((await api(statusQuery('conv-slow-probe'))).status, 200);
+      elapsed = Date.now() - start;
+      t.diagnostic(name + '期间请求耗时 ' + elapsed + ' ms');
+    } finally {
+      fs.writeFileSync(marker + '.release', 'done');
+      await Promise.allSettled(checks);
+      fs.writeFileSync(file, original);
+    }
+    for (const result of await Promise.all(checks)) assert.equal(result.status, 200);
+    assert.ok(elapsed < 1200, '停止操作不应等待' + name);
+    assert.equal(fs.readFileSync(marker, 'utf8'), '1');
+  });
+}
 
 test('缓慢历史读取不会阻塞状态与停止请求', async () => {
   const fixture = path.join(temp, 'sessions.json'), slow = fixture + '.slow';
@@ -2205,4 +2394,168 @@ test('用户启用 Git 颜色或分支标题时，控制台仍只展示真实改
   assert.deepEqual(formatted.files, baseline.files);
   assert.equal(formatted.status, baseline.status);
   assert.equal(formatted.diffStat, baseline.diffStat);
+});
+
+test('v0.4 协作设置、子任务详情、用量、独立副本和跨会话隔离',async t=>{
+  if(!process.env.PLAYWRIGHT_CORE||!process.env.CHROME_PATH) return t.skip('set PLAYWRIGHT_CORE and CHROME_PATH');
+  const {chromium}=await import(process.env.PLAYWRIGHT_CORE);
+  const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:360,height:880}});
+  page.setDefaultTimeout(6000);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.addInitScript(dir=>{ window.sidecar={conversationId:'team-ui',getWorkspaceUris:async()=>[new URL('file://'+dir).href],fetch:window.fetch.bind(window),agent:{sendMessage:async text=>window.lastMessage=text}}; },current);
+  const convId='conv-team-ui',runId='run-ui-smoke';
+  await page.goto(base);
+  await page.waitForFunction(()=>!document.querySelector('#apply').disabled);
+  await page.locator('#executionSelector label').filter({hasText:'Swarm'}).click();
+  await page.fill('#concurrency','3');
+  await page.fill('#teamBudget','85000');
+  await page.fill('#teamBudget','');
+  assert.equal(await page.isDisabled('#apply'), true);
+  await page.fill('#teamBudget','85000');
+  await page.click('#apply');
+  await page.waitForFunction(()=>window.lastMessage?.includes('执行模式：swarm'));
+  const result=(await api(statusQuery(convId))).data;
+  assert.equal(result.binding.execution,'swarm');
+  assert.equal(result.binding.concurrency,3);
+  assert.equal(result.binding.budget,85000);
+  assert.equal(result.binding.budgetBasis,'net');
+  assert.equal((await fetch(base+'/api/team/start',{method:'POST',headers:{'x-kimi-console-request':'1'}})).status,404);
+  await page.locator('#executionSelector label').filter({hasText:'Tower'}).click();
+  assert.match(await page.textContent('#modeHint'),/不保证上限/);
+  await page.click('#revertDraft');
+  assert.equal(await page.locator('input[name=execution]:checked').inputValue(),'swarm');
+  const dir=path.join(state,'antigravity-teams',runId);
+  fs.mkdirSync(dir,{recursive:true});
+  const content={execution:'tower',runId,phase:'等待验收',interactions:[],finishedAt:Date.now(),
+    missions:[{id:'M1',title:'消息同步',kind:'build',branch:'feat/message',agents:[{id:'agent-1',kind:'reviewer',name:'独立审查'}],status:'merged',tasks:[{text:'更新工具事件',done:true}]}],
+    tasks:[{kind:'subagent',id:'sub-1',agent:'agent-0',status:'ended',outcome:'completed',name:'检查会话归属',model:'test/model',result:'<iframe>保留为纯文本</iframe>'}],
+    usage:{total:1600,rows:[{source:'estimated',input:1300,output:300,read:0,write:0,agent:'agent-0',requests:1}]}};
+  fs.writeFileSync(path.join(dir,'team.json'),JSON.stringify(content));
+  writeState(s=>{s.runs[runId]=liveRun(runId,convId,{execution:'tower',towerKey:runId,status:'done',finishedAt:Date.now(),git:{isRepo:true,changedFiles:[]}});});
+  assert.equal((await api('/api/team?'+new URLSearchParams({workspace:current,convId:'someone-else',runId}))).status,400);
+  await page.reload();
+  await page.click('#tab-task');
+  await page.waitForSelector('#teamPanel:not([hidden])');
+  await page.locator('#teamPanel summary').filter({hasText:'检查会话归属'}).click();
+  await page.locator('#teamPanel summary').filter({hasText:'消息同步'}).click();
+  await page.getByText(/审查 · 独立审查/).waitFor({state:'visible'});
+  assert.match(await page.innerText('#teamBody'),/独立审查/);
+  assert.match(await page.innerText('#teamBody'),/含估算/);
+  assert.match(await page.innerText('#teamBody'),/保留为纯文本/);
+  assert.equal(await page.locator('#teamPanel iframe').count(),0);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  assert.deepEqual(errors,[]);
+  if(process.env.KIMI_UI_SHOT) {
+    await page.locator('#teamPanel').screenshot({path:process.env.KIMI_UI_SHOT});
+    await page.click('#tab-config');
+    await page.locator('#executionSelector label').filter({hasText:'Tower'}).click();
+    await page.locator('#executionSelector').screenshot({path:process.env.KIMI_UI_SHOT+'.settings.png'});
+  }
+  // Tower 运行结束时原仓库没有修改。确认应用后应直接看到工作区补丁，无需手动刷新。
+  assert.equal(spawnSync('git',['init','-q'],{cwd:current,env}).status,0);
+  await page.route('**/api/team/manage',async route=>{
+    const {action}=route.request().postDataJSON();
+    if(action==='diff') return route.fulfill({json:{ok:true,diff:{files:['tower-result.txt'],digest:'preview'}}});
+    assert.equal(action,'apply');
+    fs.writeFileSync(path.join(current,'tower-result.txt'),'verified');
+    writeState(s=>{s.runs[runId].appliedAt=Date.now();});
+    await route.fulfill({json:{ok:true}});
+  });
+  await page.click('#tab-task');
+  await page.getByRole('button',{name:'查看最终 Diff'}).click();
+  await page.getByRole('button',{name:'确认应用到原项目'}).click();
+  await page.waitForFunction(()=>document.querySelector('#teamBody').textContent.includes('已应用'));
+  await page.click('#tab-diff');
+  await page.locator('#diffFiles').getByText('tower-result.txt',{exact:true}).waitFor();
+  assert.equal(await page.locator('#diffScopes').isVisible(),false);
+  assert.deepEqual(errors,[]);
+  for(const key of ['appliedAt','cleanedAt']){
+    writeState(s=>{s.runs[runId][key]=Date.now();});
+    content.usage.rows[0].source='unknown';
+    fs.writeFileSync(path.join(dir,'team.json'),JSON.stringify(content));
+    await page.reload();
+    await page.click('#tab-task');
+    const expect=key==='appliedAt'?'已应用':'已移入废纸篓';
+    await page.waitForFunction(x=>document.querySelector('#teamBody').textContent.includes(x),expect);
+    const body=await page.innerText('#teamBody');
+    assert.doesNotMatch(body,/等待验收|含估算/);
+    assert.match(body,/来源未标明/);
+    assert.doesNotMatch(await page.innerText('#run'),/等待验收/);
+  }
+});
+
+test('同一对话有协作任务时，切到其他项目交接也不能清掉原绑定', async () => {
+  const id = 'conv-team-busy-handoff';
+  const runId = 'run-busy-handoff';
+  writeState(s => {
+    s.conversations[id] = { convId: id, workspace: current, execution: 'swarm', revision: 'busy' };
+    s.runs[runId] = liveRun(runId, id, { execution: 'swarm' });
+  });
+  try {
+    const response = await api('/api/handoff', { workspace: other, convId: id, sessionId: 'other', bindingRevision: 'busy' });
+    assert.equal(response.status, 400);
+    assert.match(response.data.error, /任务/);
+    assert.equal((await api(statusQuery(id))).data.binding.revision, 'busy');
+  } finally {
+    writeState(s => { delete s.runs[runId]; delete s.conversations[id]; });
+  }
+});
+
+test('模型选项只返回可展示的来源，完整地址仍参与线路校验', async () => {
+  const original = fs.readFileSync(configPath, 'utf8');
+  const before = (await api('/api/options')).data.models[0];
+  try {
+    fs.writeFileSync(configPath, original.replace('https://example.invalid', 'https://user:fixture-secret@example.invalid:9443/private-path?key=fixture-value'));
+    const { data } = await api('/api/options');
+    assert.equal(data.models[0].baseUrl, 'https://example.invalid:9443');
+    assert.notEqual(data.models[0].route, before.route);
+    assert.doesNotMatch(JSON.stringify(data), /fixture-secret|fixture-value|private-path/);
+  } finally { fs.writeFileSync(configPath, original); }
+});
+
+test('协作记录损坏或会话错配时仍可交接，不能混入其他任务摘要', async () => {
+  for (const variant of ['broken', 'session', 'binding', 'valid']) {
+    const convId = 'conv-snapshot-' + variant, runId = 'run-snapshot-' + variant;
+    const folder = path.join(state, 'antigravity-teams', runId);
+    fs.mkdirSync(folder, { recursive: true });
+    const run = liveRun(runId, convId, { status: 'done', execution: 'tower', towerKey: runId,
+      finishedAt: Date.now(), sessionId: 'session_ok', finalMessage: '任务本身的结论' });
+    writeState(s => {
+      s.conversations[convId] = { convId, workspace: current, towerRunId: runId, execution: 'tower', model };
+      s.runs[runId] = { ...run, convId: variant === 'binding' ? 'conv-other' : convId };
+    });
+    fs.writeFileSync(path.join(folder, 'team.json'), JSON.stringify({
+      runId, startedAt: run.startedAt, execution: 'tower', finishedAt: run.finishedAt,
+      sessionId: variant === 'session' ? 'session_different' : run.sessionId,
+      phase: '协作详情原文', tasks: [], missions: variant === 'broken' ? {} : [], interactions: [],
+    }));
+    if (variant !== 'binding') {
+      const { data } = await api('/api/team?' + new URLSearchParams({ workspace: current, runId, convId }));
+      assert.equal(!!data.team, variant === 'valid', variant);
+    }
+    const result = await api('/api/handoff', params(current, { convId, sessionId: '' }));
+    assert.equal(result.status, 200, variant);
+    assert.equal(result.data.message.includes('协作详情原文'), variant === 'valid', variant);
+    assert.equal(result.data.message.includes('任务本身的结论'), variant !== 'binding', variant);
+  }
+});
+
+test('已结束且缺少协作快照时提示缺失，切换工作区立即清空上一次的任务', browserOnly, async t => {
+  const convId = 'conv-team-missing';
+  const runId = 'run-missing-team';
+  writeState(s => {
+    s.runs[runId] = liveRun(runId, convId, { status: 'failed', execution: 'swarm', finishedAt: Date.now() });
+  });
+  const page = await consolePage(t, 'team-missing');
+  await page.goto(base);
+  await page.click('#tab-task');
+  await page.waitForSelector('#teamPanel:not([hidden]) #teamBody p');
+  assert.match(await page.innerText('#teamBody'), /缺失|未找到/);
+  assert.doesNotMatch(await page.innerText('#teamBody'), /等待主控/);
+  await page.evaluate(() => window.changeWorkspace([]));
+  assert.equal(await page.isVisible('#teamPanel'), false);
+  assert.equal(await page.textContent('#teamBody'), '');
 });

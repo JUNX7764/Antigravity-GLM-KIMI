@@ -2,7 +2,9 @@
 
 这份手册面向插件开发和排查；第一次使用请从 [README](../README.md) 开始。侧车、状态文件、派活流程、接口和升级实现见 [实现方案](IMPLEMENTATION.md)。
 
-## 权限、思考档位与停止任务
+v0.4.0 增加 `recommend` 及 `--execution normal|swarm|tower`。高级模式使用独立 KAP 服务，权限、档位和历史恢复以 [协作与验收指南](COLLABORATION.md) 为准。
+
+## 普通模式的权限、思考档位与停止任务
 
 **权限档位默认是 `auto`**（全自动，不拦截高危动作）。另一个档位是 `yolo`（常规修改自动执行，高危动作拦截）。
 
@@ -40,7 +42,7 @@ node skills/kimi/scripts/run-kimi.mjs bind --conv-id "conv-<对话ID>" --clear
 
 ### 限时与续跑
 
-`--timeout` 控制总时限，默认 7200 秒。`--idle-timeout` 控制无进展时限，默认 1200 秒。分别传 0 可关闭对应时限。两项均接受不超过 604800 的非负整数秒。宿主取消等待、监督进程退出后，独立运行的 Kimi 不再受这两个计时器控制，仍可查询和停止。
+`--timeout` 控制总时限，默认 7200 秒。`--idle-timeout` 控制无进展时限，默认 1200 秒。分别传 0 可关闭对应时限。两项均接受不超过 604800 的非负整数秒。宿主取消等待、监督进程退出后，普通模式的计时器停止，仍可查询和停止 Kimi。Swarm 和 Tower 的后台进程会在轮询时自行核对时限。等待接口响应、重连或 Git 操作可能延迟停止。
 
 可以给长时间不输出的构建单独放宽无进展时限，或对已中断任务使用原对话 ID 和状态查询返回的任务 ID。
 
@@ -95,4 +97,18 @@ PLAYWRIGHT_CORE="/absolute/path/to/playwright-core/index.mjs" \
 CHROME_PATH="/absolute/path/to/Chrome" bash scripts/test-full.sh
 ```
 
-完整验收要求全部通过且零跳过。GitHub Actions 在拉取请求、推送到 main 或手动触发时，用独立安装的 Chromium 运行同一命令。
+浏览器回归要求全部通过且零跳过。
+
+## 发版前验收
+
+在 macOS 的 Git 检出目录中，使用 Node.js 24、Git、系统 `trash`、Chrome 和 Playwright。把 `KIMI_BIN` 指向真实可执行文件。本地一键验收不会安装插件、上传或发版。
+
+```sh
+PLAYWRIGHT_CORE="/absolute/path/to/playwright-core/index.mjs" \
+CHROME_PATH="/absolute/path/to/Chrome" \
+KIMI_BIN="$HOME/.kimi-code/bin/kimi" bash scripts/test-release.sh --clean
+```
+
+开发时可省略 `--clean`，此时检查当前文件、Git 是否已跟踪以及控制台能否组装，允许尚未提交的修改。正式验收加上 `--clean`，同时拦截未提交的修改。单独运行 `node scripts/check-release.mjs` 可快速查漏。已安装的副本没有 Git 元数据，体检只检查文件和页面。
+
+GitHub Actions 在拉取请求、推送到 main、推送以 v 开头的标签或手动触发时，先检查干净检出并运行 Chromium 回归。标签和手动触发还会在 [macOS 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上按 [Kimi 官方校验清单](https://code.kimi.com/kimi-code/binaries/2.11.0/manifest.json) 固定 CLI 2.11.0。下载文件通过 SHA-256 和版本校验后再运行 KAP。模型服务只在本机回环地址应答，不需要云端密钥。服务端模型质量、实际账单和桌面审批仍需单独验收。

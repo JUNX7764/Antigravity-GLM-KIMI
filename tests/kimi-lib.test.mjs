@@ -459,3 +459,80 @@ test('续时按对话、目录、任务、原期限做原子校验；心跳不�
   run.stopRequested=true;
   assert.throws(()=>extend('conv-a',temp,'x',run.deadlineAt));
 });
+
+test('慢速 Tower 验收超过 30 秒仍不可抢占存活进程的状态锁', () => {
+  const file = path.join(temp, 'slow-review.lock');
+  fs.writeFileSync(file, process.pid + ':review');
+  ageLock(file, 65000);
+  assert.throws(() => lib.withFileLock(file, () => {}, { timeoutMs: 30 }), { code: 'LOCK_TIMEOUT' });
+  assert.equal(fs.readFileSync(file, 'utf8'), process.pid + ':review');
+});
+
+test('监督进程提前退出后从同一 Tower 快照补回验收结果，拒绝错配记录', () => {
+  const run = seedRun({ runId: 'run-after-exit', towerKey: 'run-first', execution: 'tower', sessionId: 'session_fixture' });
+  const dir = path.join(lib.paths().stateHome, 'antigravity-teams', run.runId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(run.logFile, JSON.stringify({ type: 'session.resume_hint', session_id: run.sessionId }));
+  const delivery = { files: ['sample.txt'], tip: 'a'.repeat(40), blocked: false };
+  const save = sessionId => fs.writeFileSync(path.join(dir, 'team.json'), JSON.stringify({
+    runId: run.runId, execution: 'tower', sessionId, startedAt: run.startedAt, finishedAt: Date.now(), delivery,
+    tasks: [], missions: [], interactions: [],
+  }));
+  save('session_elsewhere');
+  assert.ok(!lib.finalizeOrphan(run).delivery);
+  save(run.sessionId);
+  const recovered = lib.finalizeOrphan(run);
+  assert.equal(recovered.status, 'done');
+  assert.equal(recovered.delivery?.tip, delivery.tip);
+  assert.match(recovered.step, /验收/);
+  assert.equal(recovered.delivery.workspace, path.join(lib.paths().stateHome, 'antigravity-tower', run.towerKey));
+});
+
+test('已存在的状态文件损坏时拒绝写入，保留原文供恢复', () => {
+  const previous = process.env.KIMI_COLLABORATOR_STATE_HOME;
+  process.env.KIMI_COLLABORATOR_STATE_HOME = fs.mkdtempSync(path.join(temp, 'broken-'));
+  try {
+    assert.deepEqual(lib.readStatus(), lib.emptyStatus());
+    for (const data of ['{"runs":', 'null', '{"runs":[]}', '{"conversations":"bad"}', '{"runs":{"abc":null}}', '{"schemaVersion":99,"runs":{}}']) {
+      fs.writeFileSync(lib.paths().status, data);
+      assert.throws(() => lib.updateStatus(s => { s.runs.next = {}; }), /状态文件/);
+      assert.equal(fs.readFileSync(lib.paths().status, 'utf8'), data);
+    }
+  } finally { process.env.KIMI_COLLABORATOR_STATE_HOME = previous; }
+});
+
+test('一次性普通任务不把原项目会话写进 Tower 绑定', () => {
+  const state = lib.emptyStatus(), convId = 'conv-override';
+  const binding = lib.setConversation(state, convId, { execution: 'tower', towerRunId: 'run-tower', sessionId: null });
+  lib.syncRunBinding(state, { convId, execution: 'normal', bindingRevision: binding.revision, sessionId: 'session_normal' });
+  assert.equal(state.conversations[convId].sessionId, null);
+  assert.equal(state.conversations[convId].towerRunId, 'run-tower');
+});
+
+test('父进程的 Git 目录、索引或工作树不能把改动统计指向另一个项目', () => {
+  const a = fs.mkdtempSync(path.join(temp, 'repo-a-'));
+  const b = fs.mkdtempSync(path.join(temp, 'repo-b-'));
+  for (const cwd of [a, b]) assert.equal(spawnSync('git', ['init', '-q'], { cwd }).status, 0);
+  fs.writeFileSync(path.join(a, 'own'), 'a');
+  fs.writeFileSync(path.join(b, 'other'), 'b');
+  const old = process.env;
+  try {
+    process.env = { ...old, GIT_DIR: path.join(b, '.git'), GIT_WORK_TREE: b, GIT_INDEX_FILE: path.join(b, '.git/index') };
+    const summary = lib.gitSnapshot(a);
+    assert.equal(summary.isRepo, true);
+    assert.deepEqual(lib.parseGitStatus(summary.status).map(x => x.path), ['own']);
+  } finally { process.env = old; }
+});
+
+test('Git 状态读取失败不能声称零改动或把原本的脏文件算成已删除', () => {
+  const repo = fs.mkdtempSync(path.join(temp, 'git-broken-'));
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  fs.writeFileSync(path.join(repo, 'keep'), 'draft');
+  const before = lib.gitSnapshot(repo);
+  fs.writeFileSync(path.join(repo, '.git/index'), 'incomplete');
+  const after = lib.gitSnapshot(repo);
+  assert.equal(after.statusUnavailable, true);
+  assert.equal(lib.summarizeRunGit(repo, before, after).statusUnavailable, true);
+  assert.deepEqual(lib.summarizeRunGit(repo, before, after).changedFiles, []);
+  assert.equal(lib.summarizeRunGit(repo, after, before).statusUnavailable, true);
+});

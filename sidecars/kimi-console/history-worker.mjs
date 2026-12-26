@@ -1,10 +1,12 @@
 // All synchronous CLI and wire history reads live off the HTTP event loop.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parentPort } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { summarizeSession, buildHandoff, normalizeMessage } from './handoff.mjs';
+import { inspectBase, isTowerCopy } from '../../skills/kimi/scripts/tower-workspace.mjs';
 import { readDiff } from './diff.mjs';
 import { readActivity } from './activity.mjs';
 import * as lib from '../../skills/kimi/scripts/kimi-lib.mjs';
@@ -45,6 +47,7 @@ function list(p) {
   const all = p.all === true || p.all === 'true' || p.all === '1';
   let items = snapshot.sessions.filter((s) => {
     const w = s.workDir || s.projectWorkDir;
+    if (w && isTowerCopy(w)) return false;
     if (w && /(?:^|[\\/])scratch\.tmp(?:[\\/]|$)/.test(w) && !exists(w)) return false;
     return all || (!!w && lib.sameDir(w, dir));
   });
@@ -77,7 +80,7 @@ function preview(p) {
     const workspace = binding?.workspace || p.workspace;
     const matches = (r) => lib.sameDir(r.workspace, workspace) && lib.belongsToConv(r, wanted);
     const current = lib.activeRuns(state).filter(matches).sort((a, b) => b.startedAt - a.startedAt)[0];
-    const expected = current?.sessionId || binding?.sessionId || (!binding && lib.latestFinishedRun(state, matches)?.sessionId);
+    const expected = current?.sessionId || state.runs[binding?.towerRunId]?.sessionId || binding?.sessionId || (!binding && lib.latestFinishedRun(state, matches)?.sessionId);
     if (id !== expected) throw new Error('当前会话已变更，请刷新后重试');
     const runs = [...Object.values(state.runs), state.activeRun, state.lastRun]
       .filter((r) => r?.sessionId === id && matches(r));
@@ -111,8 +114,56 @@ function runCommand(args) {
   }
   return data;
 }
+// Suggestions are names only. Never run Git in a neighbouring project until it is chosen.
+function nearbyRepos(dir) {
+  const parent = path.dirname(dir);
+  const results = [];
+  if (parent === path.parse(parent).root || !exists(dir)) return results;
+  try {
+    const entries = fs.opendirSync(parent);
+    try {
+      for (let i = 0; i < 256; i++) {
+        const item = entries.readSync();
+        if (!item) break;
+        if (!item.isDirectory() || item.name.startsWith('.') || /[\r\n]/.test(item.name)) continue;
+        const candidate = path.join(parent, item.name);
+        if (candidate !== dir && fs.existsSync(path.join(candidate, '.git')) && !isTowerCopy(candidate))
+          results.push(candidate);
+      }
+    } finally { entries.closeSync(); }
+  } catch { /* Manual path selection still works without directory listing permission. */ }
+  return results.sort();
+}
+function checkTower(p) {
+  const raw = typeof p.workspace === 'string' ? p.workspace : '';
+  const input = raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+  if (!path.isAbsolute(input) || /[\x00-\x1f]/.test(input))
+    throw Error('请填写源码仓库的绝对路径，支持 ~/ 开头。');
+  const dir = lib.normalizeWorkspace(input);
+  if (/[\x00-\x1f]/.test(dir)) throw Error('目录路径中不能包含控制字符。');
+  const result = { ok: true, workspace: dir, candidates: yes(p.suggest) ? nearbyRepos(dir) : [] };
+  try {
+    const { ref, head } = inspectBase(dir);
+    const permissionMode = lib.getWorkspaceDefault(lib.readStatus(), dir).permissionMode;
+    return { ...result, ready: true, ref, head, permissionMode };
+  } catch (e) {
+    if (e.repoRoot && !/[\x00-\x1f]/.test(e.repoRoot) && !isTowerCopy(e.repoRoot))
+      result.candidates.unshift(e.repoRoot);
+    return { ...result, ready: false, reason: e.message };
+  }
+}
 function bind(p) {
   const dir = workspace(p), id = convId(p), args = ['bind', '--conv-id', id, '--workspace', dir, '--model', String(p.model || lib.DEFAULT_MODEL)];
+  if (p.execution === 'tower' && p.towerBase) {
+    try {
+      const base = inspectBase(dir);
+      if (base.head !== p.towerBase.head || base.ref !== p.towerBase.ref)
+        throw Error('预检查后分支或提交已变化，请核对新基线再应用。');
+    } catch (error) {
+      error.data = { blocked: { code: 'TOWER_WORKSPACE', message: error.message } };
+      throw error;
+    }
+  }
   // 未显式选权限时由运行器沿用绑定或项目记忆，不能代用户把 yolo 改成 auto。
   if (p.permissionMode || p.permission) args.push('--permission', String(p.permissionMode || p.permission));
   for (const [key, flag] of [['bindingRevision', '--binding-revision'], ['modelRoute', '--model-route'], ['resumeApprovalId', '--resume-approval-id']]) {
@@ -120,6 +171,10 @@ function bind(p) {
     if (typeof p[key] !== 'string' || !p[key] || p[key].startsWith('-')) throw new Error('绑定信息无效，请刷新后再试');
     args.push(flag, p[key]);
   }
+  for (const [field,flag] of [['execution','--execution'],['budget','--budget'],['budgetBasis','--budget-basis'],['workerModel','--worker-model'],['concurrency','--concurrency']]) {
+    if (p[field]!==undefined) args.push(flag,String(p[field]));
+  }
+  if (yes(p.freshTower)) args.push('--new-session');
   if (p.effort) args.push('--effort', String(p.effort));
   if (p.sessionId) { validateSessionDirectory(currentSession(p.sessionId)); args.push('--session', String(p.sessionId)); }
   if (yes(p.forceResume)) args.push('--force-resume');
@@ -127,7 +182,7 @@ function bind(p) {
   const b = result.binding;
   // 思考档位只在模型支持且确实有生效值时才输出，避免多出空行
   const effortLine = result.effort ? `思考档位：${result.effort}` : '';
-  const message = normalizeMessage(['/kimi [表单已选] [控制台已同步]', `项目：${b.projectName}`, `路径：${b.workspace}`, `模型：${b.model}（${result.model.kind}）`, `权限：${b.permissionMode}`, effortLine, `会话ID：${b.sessionId || '新开独立会话'}`, '模式：kimi', yes(p.forceResume) && b.sessionId ? '强制续聊：是' : '', ...result.notices, ...result.warnings, '[最近历史对话上下文]', summary.text].filter(Boolean).join('\n'));
+  const message = normalizeMessage(['/kimi [表单已选] [控制台已同步]', `项目：${b.projectName}`, `路径：${b.workspace}`, `模型：${b.model}（${result.model.kind}）`, `权限：${b.permissionMode}`, effortLine, `会话ID：${b.sessionId || '新开独立会话'}`, '模式：kimi', b.execution!=='normal' && '执行模式：'+b.execution+'，'+(b.execution==='tower'?'建议并发':'最大并发')+b.concurrency+(b.budget?'，预算提醒并中止 '+b.budget+' tokens（'+(b.budgetBasis==='total'?'含缓存读取':'不含缓存读取')+'）':'')+(b.workerModel?'，首选子模型 '+b.workerModel:''), yes(p.forceResume) && b.sessionId ? '强制续聊：是' : '', ...result.notices, ...result.warnings, '[最近历史对话上下文]', summary.text].filter(Boolean).join('\n'));
   return { ...result, summary, message };
 }
 function handoff(p) {
@@ -145,11 +200,17 @@ function handoff(p) {
   if (!boundRecovery) validateSessionDirectory(session);
   if (session && !lib.sameDir(session.workDir || session.projectWorkDir, dir)) throw new Error('会话与工作区不一致');
   const matches = r => r.convId === id && lib.sameDir(r.workspace, dir);
-  if (lib.activeRuns(state).some(matches)) throw new Error('任务仍在执行，请先停止或等待它结束再交接。');
-  const run = session && lib.latestFinishedRun(state, r => matches(r) && r.sessionId === session.id);
+  // A handoff clears the entire conversation, including a binding in another project.
+  const busy = s => lib.projectBusy(s, { convId: id, workspace: dir }) ||
+    lib.activeRuns(s).some(r => lib.normalizeConvId(r.convId) === id);
+  if (busy(state)) throw new Error('任务仍在执行，请先停止或等待它结束再交接。');
+  const tower = !session && binding?.towerRunId && lib.sameDir(dir, binding.workspace)
+    ? state.runs[binding.towerRunId] : null;
+  const run = session ? lib.latestFinishedRun(state, r => matches(r) && r.sessionId === session.id)
+    : tower?.execution === 'tower' && tower.runId === binding.towerRunId && matches(tower) ? tower : null;
   const packet = buildHandoff(session, p.sessionId === '' ? null : binding, dir, config(), run);
   lib.updateStatus((s) => {
-    if (lib.activeRuns(s).some(matches)) throw new Error('任务已启动，请先停止或等待结束再交接。');
+    if (busy(s)) throw new Error('任务已启动，请先停止或等待结束再交接。');
     const now = lib.getConversation(s, id);
     const unchanged = binding?.revision && now?.revision ? binding.revision === now.revision : JSON.stringify(binding) === JSON.stringify(now);
     if (!unchanged) { const error = new Error('交接期间绑定已变更，请刷新后重新交接'); error.status = 409; throw error; }
@@ -158,7 +219,8 @@ function handoff(p) {
   return { ok: true, packet, message: packet.text };
 }
 
-const handlers = { list, preview, bind, handoff, diff: readDiff };
+const handlers = { list, preview, bind, handoff, checkTower, diff: readDiff,
+  capabilities: () => lib.getCliCapabilities({ timeoutMs: 5000 }) };
 parentPort.on('message', ({ id, type, params }) => {
   try {
     if (!Object.hasOwn(handlers, type)) throw new Error('未知的历史会话操作');

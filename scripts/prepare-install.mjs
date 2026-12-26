@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const omitted = new Set(['.git', '.github', '.tmp', 'node_modules', '.venv', '__pycache__']);
+const skipEntry = name => omitted.has(name) || name === '.DS_Store' ||
+  /^\.env(?:\.|$)|\.(?:log|tmp|bak)$/i.test(name);
 const docs = ['skills/kimi/SKILL.md', 'rules/AGENTS.md'];
 export const defaultInstallDir = () => path.join(os.homedir(), '.gemini/config/plugins/kimi-collaborator');
 export const shellQuote = (value) => `'${value.replace(/'/g, "'\\''")}'`;
@@ -22,12 +24,12 @@ export function prepareInstall(source, destination, installDir) {
   const root = path.resolve(source);
   fs.mkdirSync(destination, { recursive: true });
   for (const name of fs.readdirSync(root)) {
-    if (omitted.has(name)) continue;
+    if (skipEntry(name)) continue;
     fs.cpSync(path.join(root, name), path.join(destination, name), {
       recursive: true,
       verbatimSymlinks: true,
       filter: (entry) => {
-        if (omitted.has(path.basename(entry))) return false;
+        if (skipEntry(path.basename(entry))) return false;
         if (fs.lstatSync(entry).isSymbolicLink()) throw new Error(`安装包不支持符号链接：${entry}`);
         return true;
       },

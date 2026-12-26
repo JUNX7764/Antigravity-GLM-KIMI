@@ -16,7 +16,7 @@
  * 安全校验与回滚：
  *   1. 防并发：已有存活升级进程时拒绝重复启动
  *   2. 目标版本必须严格高于当前 plugin.json 版本
- *   3. 下载地址只允许 github.com / codeload.github.com / objects.githubusercontent.com，
+ *   3. 下载及跳转仅允许 GitHub 和相应资产域名，
  *      或显式配置的 KIMI_UPDATE_ARCHIVE_BASE / KIMI_UPDATE_API_BASE 同源地址（离线测试用）
  *   4. 有 sha256Url 时强制校验，不匹配立即中止
  *   5. 解压后校验 plugin.json 的 name === kimi-collaborator 且 version 与目标版本一致
@@ -36,14 +36,14 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { prepareInstall, verifyInstalled } from "../../../scripts/prepare-install.mjs";
 import { fileURLToPath } from "node:url";
-import { activeRuns, isPidAlive, isTable, paths, readJsonSafe, str, stripBom, withFileLock } from "./kimi-lib.mjs";
+import { activeRuns, activeOperations, isPidAlive, isTable, paths, readJsonSafe, readStatus, str, withFileLock } from "./kimi-lib.mjs";
 import { checkForUpdate, clearUpdateCache, isVersionNewer, parseSemver, pluginRoot, readPluginManifest, updateConfig } from "./update-check.mjs";
 
 export const PLUGIN_NAME = "kimi-collaborator";
 export const STATUS_FILE_NAME = "antigravity-kimi-update-status.json";
 export const LOG_DIR_NAME = "antigravity-kimi-update-logs";
 export const DEFAULT_INSTALL_DIR = path.join(os.homedir(), ".gemini", "config", "plugins", PLUGIN_NAME);
-const ALLOWED_HOSTS = new Set(["github.com", "codeload.github.com", "objects.githubusercontent.com"]);
+const ALLOWED_HOSTS = new Set(["github.com", "codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]);
 const DOWNLOAD_TIMEOUT_MS = 120 * 1000;
 const COMMAND_TIMEOUT_MS = 120 * 1000;
 
@@ -150,11 +150,11 @@ export function isAllowedUpdateUrl(url, env = process.env) {
   } catch {
     return false;
   }
-  if (!parsed.hostname) return false;
+  if (!parsed.hostname || parsed.username || parsed.password || !['http:', 'https:'].includes(parsed.protocol)) return false;
   const cfg = updateConfig(env);
   const configured = new Set([originOf(cfg.apiBase), originOf(cfg.archiveBase)].filter(Boolean));
   if (configured.has(parsed.origin)) return true;
-  if (parsed.protocol !== "https:") return false;
+  if (parsed.protocol !== "https:" || parsed.port) return false;
   return ALLOWED_HOSTS.has(parsed.hostname.toLowerCase());
 }
 
@@ -218,23 +218,45 @@ function runCommand(bin, args, { cwd, log, env }) {
   return output;
 }
 
-async function download(url, file, { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS }) {
+async function download(url, file, { fetchImpl, env, timeoutMs = DOWNLOAD_TIMEOUT_MS }) {
   if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 fetch");
-  const response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
-  fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()));
+  const signal = AbortSignal.timeout(timeoutMs);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    const response = await fetchImpl(url, { signal, redirect: 'manual' });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel();
+      const location = response.headers.get('location');
+      if (!location) throw Error('下载跳转缺少目标地址');
+      url = new URL(location, url).href;
+      if (!isAllowedUpdateUrl(url, env)) throw Error('下载跳转地址不在允许的域名白名单内');
+      continue;
+    }
+    if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
+    fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()));
+    return;
+  }
+  throw Error('下载跳转次数过多');
+}
+
+function installIdentity(dir) {
+  const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return '';
+  const manifest = path.join(dir, 'plugin.json');
+  if (!stat.isDirectory() || !fs.lstatSync(manifest, { throwIfNoEntry: false })?.isFile() ||
+      readJsonSafe(manifest)?.name !== PLUGIN_NAME)
+    throw Error('无法确认目标安装目录属于当前插件，已保留原文件');
+  return [stat.dev, stat.ino, stat.ctimeNs, sha256File(manifest)].join(':');
 }
 
 function assertTasksIdle(file) {
   let status;
   try {
-    status = JSON.parse(stripBom(fs.readFileSync(file, "utf8")));
-    if (!isTable(status) || (status.runs != null && !isTable(status.runs))) throw new Error("任务状态格式无效");
-  } catch (error) {
-    if (error.code === "ENOENT") return;
+    status = readStatus(file);
+  } catch {
     throw new Error(`无法确认当前 Kimi 任务状态，请检查 ${file} 后重试`);
   }
-  if (activeRuns(status).length) throw new Error("当前有 Kimi 任务正在运行，请等待完成或停止后再升级");
+  if (activeRuns(status).length || activeOperations(status).length)
+    throw new Error("当前有 Kimi 任务正在运行或协作成果正在处理，请等待完成后再升级");
 }
 
 /**
@@ -276,7 +298,7 @@ export async function runUpdate(options = {}) {
   let tmpRoot = "";
   let backupDir = "";
   // 升级前安装目录是否存在：只在真正动过安装目录之后才允许清理/回滚，早期校验失败一律不碰它
-  const hadInstallDir = fs.existsSync(installDir);
+  let originalInstall = '';
   let installTouched = false;
 
   const cleanup = () => {
@@ -304,7 +326,7 @@ export async function runUpdate(options = {}) {
         message += `。 ${detail}`;
         log.write(detail);
       }
-    } else if (installTouched && !hadInstallDir) {
+    } else if (installTouched && !originalInstall) {
       try {
         fs.rmSync(installDir, { recursive: true, force: true });
       } catch {
@@ -325,19 +347,22 @@ export async function runUpdate(options = {}) {
     if (sha256Url && !isAllowedUpdateUrl(sha256Url, env)) throw new Error(`校验文件地址不在允许的域名白名单内：${sha256Url}`);
 
     assertTasksIdle(taskStatus);
+    originalInstall = installIdentity(installDir);
+    if (originalInstall && !isVersionNewer(targetVersion, readPluginManifest(installDir)?.version))
+      throw Error('目标版本不高于已安装插件，请重新检查更新');
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kimi-collaborator-update-"));
     const archivePath = path.join(tmpRoot, "plugin.tar.gz");
     const extractDir = path.join(tmpRoot, "extract");
     fs.mkdirSync(extractDir, { recursive: true });
 
     setStage("downloading", "正在下载新版本…");
-    await download(downloadUrl, archivePath, { fetchImpl });
+    await download(downloadUrl, archivePath, { fetchImpl, env });
     log.write(`已下载 ${downloadUrl}（${fs.statSync(archivePath).size} 字节）`);
 
     setStage("verifying", "正在校验安装包…");
     if (sha256Url) {
       const sumPath = path.join(tmpRoot, "plugin.sha256");
-      await download(sha256Url, sumPath, { fetchImpl });
+      await download(sha256Url, sumPath, { fetchImpl, env });
       const expected = parseChecksum(fs.readFileSync(sumPath, "utf8"));
       if (!expected) throw new Error("校验文件里没有可用的 SHA256 值");
       const actual = sha256File(archivePath);
@@ -364,11 +389,15 @@ export async function runUpdate(options = {}) {
       assertTasksIdle(taskStatus);
       setStage("installing", "正在安装并启用插件…");
     });
-    if (hadInstallDir) {
+    if (installIdentity(installDir) !== originalInstall)
+      throw Error('下载期间安装目录已变化，已停止安装，请重新检查版本');
+    if (originalInstall) {
       const dest = path.join(tmpRoot, "backup");
       fs.cpSync(installDir, dest, { recursive: true, verbatimSymlinks: true });
       backupDir = dest;
       log.write(`已备份旧插件到 ${backupDir}`);
+      if (installIdentity(installDir) !== originalInstall)
+        throw Error('备份期间安装目录已变化，已停止安装，请重新检查版本');
     }
     installTouched = true;
     runCommand(agyBin, ["plugin", "install", preparedDir], { log, env });

@@ -842,7 +842,7 @@
   }
 
   /* 不支持 base-select 的浏览器也要有完整边框与宽度 */
-  #model {
+  #model, #teamHistory, #workerModel, #budgetBasis, #teamDialog select, #towerRepo, #towerCustom {
     width: 100%;
     min-height: 36px;
     padding: var(--s-1) var(--s-2);
@@ -2131,4 +2131,51 @@
   .action-status:is([data-status="timeout"],[data-status="stopped"]) { color: var(--c-danger); }
   #diffScopes { margin-bottom: 8px; }
   .diff-file .diff-nums[hidden] { display: none; }
+}
+
+@layer components {
+  #teamOptions { margin-top: var(--s-2); }
+  #towerDirectory { gap: var(--s-1); overflow-wrap: anywhere; }
+  #towerDirectory .field-label { margin: 0; }
+  #towerRepo, #towerCustom { min-width: 0; text-overflow: ellipsis; }
+  #towerResult[data-tone="bad"] { color: var(--c-danger); }
+  #towerResult[data-tone="ok"] { color: var(--c-ok); }
+  #towerChange { color: var(--c-warn); }
+  .team-settings { display:grid; grid-template-columns: minmax(0,2fr) minmax(0,3fr); gap:var(--s-2); }
+  .team-settings label { color:var(--c-ink-2); font-size:12px; }
+  .team-settings input,#teamDialog textarea {
+    display:block; width:100%; min-width:0; padding:6px 8px; margin-top:4px;
+    border:1px solid var(--c-line); border-radius:var(--r-control); background:var(--c-field);
+  }
+  #teamDialog textarea { min-height:100px; resize:vertical; }
+  #teamBody, #teamDialogBody { overflow-wrap:anywhere; }
+  .team-item { border-top:1px solid var(--c-line); padding:8px 0 0; min-width:0; }
+  .team-item > summary { display:flex; gap:8px; cursor:pointer; align-items:baseline; font-size:12px; font-weight:500; }
+  .team-item > summary span:first-child { flex:1; }
+  .team-item > summary span:last-child { color:var(--c-ink-3); }
+  .team-item[data-tone=done] > summary span:last-child { color:light-dark(#11714e,#68d4aa); }
+  .team-item[data-tone=warn] > summary span:last-child { color:light-dark(#ad4c13,#ffb275); }
+  .team-item[open] > summary { margin-bottom:8px; }
+  .team-item .hint { white-space:pre-wrap; }
+  .team-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .team-patch { white-space:pre; font:11px/1.55 var(--font-mono); overflow:auto; max-height:48vh; }
+  .team-count { font-size:12px; font-weight:550; font-variant-numeric:tabular-nums; }
+  #teamPanel progress { display:block; width:100%; height:5px; }
+  #teamHistory, #workerModel, #budgetBasis { min-width:0; max-width:100%; }
+  .storage-totals, .storage-row { display:grid; gap:var(--s-2); min-width:0; }
+  .storage-totals {
+    grid-template-columns:repeat(3,minmax(0,1fr)); font-variant-numeric:tabular-nums;
+    background:var(--c-field); border-radius:var(--r-control); padding:var(--s-3);
+  }
+  .storage-totals strong { display:block; font-size:13px; }
+  .storage-row {
+    grid-template-columns:minmax(0,1fr) auto; align-items:center;
+    border-top:1px solid var(--c-line); padding-top:var(--s-3);
+  }
+  .storage-row .hint-warning { grid-column:1 / -1; }
+  .storage-row h3 { font-size:13px; font-weight:550; margin:0 0 4px; }
+  .storage-row .btn { justify-self:end; }
+  .storage-row .hint, .storage-totals .hint { font-size:12px; }
+  .storage-info { font-variant-numeric:tabular-nums; }
+  .storage-info strong { font-size:18px; }
 }

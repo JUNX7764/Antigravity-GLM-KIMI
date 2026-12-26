@@ -71,6 +71,7 @@ function statusLetter(code) {
 
 export function workspaceDiff({ dir, lazy, file: requested }) {
   const snapshot = lib.gitSnapshot(dir, { withDiffStat: !requested });
+  if (snapshot.statusUnavailable) throw Error('无法读取 Git 状态，请检查仓库和索引后刷新。');
   const empty = { ok: true, ...snapshot, summary: { files: 0, added: 0, deleted: 0 }, files: [], truncated: false };
   if (!snapshot.isRepo) return empty;
   const base = snapshot.head ? ['HEAD'] : ['--cached'];
@@ -128,7 +129,7 @@ export function readDiff(p) {
   const state = lib.readStatus();
   const binding = lib.getConversation(state, convId);
   const run = lib.latestFinishedRun(state, r => lib.belongsToConv(r, convId) && lib.sameDir(dir, r.workspace));
-  if (!convId || run?.runId !== runId || !run.git?.isRepo ||
+  if (!convId || run?.runId !== runId || !run.git?.isRepo || run.git.statusUnavailable ||
       (binding && binding.sessionId !== run.sessionId)) throw new Error('本轮任务已变更，请刷新');
   const git = run.git;
   const names = git.changedFiles || [];

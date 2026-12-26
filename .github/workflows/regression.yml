@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -21,6 +22,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Verify release inputs in a clean checkout
+        run: node scripts/check-release.mjs --clean
       - name: Install isolated browser test tools
         run: |
           tools="$RUNNER_TEMP/kimi-browser"
@@ -31,3 +34,43 @@ jobs:
           echo "CHROME_PATH=$(node -p 'require(process.argv[1]).chromium.executablePath()' "$core")" >> "$GITHUB_ENV"
       - name: Run all tests with Chromium and reject skips
         run: bash scripts/test-full.sh
+
+  kap:
+    # Exercise the native macOS sandbox on release tags and manual rehearsals.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify release inputs in a clean checkout
+        run: node scripts/check-release.mjs --clean
+      - name: Fetch and verify the pinned Kimi CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='2.11.0'
+          case "$(uname -m)" in
+            arm64) arch=arm64; sha=fece4e3622a0cd430a1b6745be428b2b7391d12b3b7d8c98edfcd7723f988d11 ;;
+            x86_64) arch=x64; sha=770b499ae85c395eb0d34551f11da247b4a1a87f74a5f21581d6abfd46624971 ;;
+            *) echo 'Unsupported runner architecture' >&2; exit 1 ;;
+          esac
+          tools="$(mktemp -d "$RUNNER_TEMP/kimi-kap.XXXXXX")"
+          curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error \
+            --retry 3 --max-time 180 -o "$tools/kimi" \
+            "https://code.kimi.com/kimi-code/binaries/$version/kimi-code-darwin-$arch"
+          printf '%s  %s\n' "$sha" "$tools/kimi" | shasum -a 256 -c -
+          chmod 700 "$tools/kimi"
+          test "$(KIMI_CODE_HOME="$tools/home" "$tools/kimi" --version)" = "$version"
+          echo "KIMI_BIN=$tools/kimi" >> "$GITHUB_ENV"
+      - name: Run KAP against the loopback provider
+        run: |
+          test -x "$KIMI_BIN"
+          test -x /usr/bin/sandbox-exec
+          command -v trash
+          node scripts/test-kap.mjs

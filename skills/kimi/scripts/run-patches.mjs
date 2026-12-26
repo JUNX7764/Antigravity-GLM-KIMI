@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { paths, parseGitStatus } from './kimi-lib.mjs';
+import { paths, parseGitStatus, workspaceEnv } from './kimi-lib.mjs';
 
 const oneFile = 256 * 1024;
 export function fileState(dir, name) {
@@ -59,7 +59,7 @@ export function storeRunPatches(run, before) {
     if (!original && !after.file) { item.patch = ''; continue; }
     const res = spawnSync('git', ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '-U0', '--',
       original ? '-' : '/dev/null', after.file ? './' + name : '/dev/null'], {
-      cwd: run.workspace, input: original ?? undefined, encoding: 'utf8', maxBuffer: oneFile, timeout: 1000,
+      cwd: run.workspace, env: workspaceEnv(), input: original ?? undefined, encoding: 'utf8', maxBuffer: oneFile, timeout: 1000,
     });
     if (res.error || ![0, 1].includes(res.status)) continue;
     const patch = res.stdout.replace(/^diff --git .*\n/, '').replace(/^index .*\n/, '')

@@ -79,7 +79,15 @@ function formatBanner(run) {
   if (Number.isFinite(run.durationS)) parts.push(`耗时 ${formatDuration(run.durationS)}`);
   const git = run.git && typeof run.git === "object" ? run.git : {};
   const changed = Array.isArray(git.changedFiles) ? git.changedFiles.length : String(git.status || "").split(/\r?\n/).filter(Boolean).length;
-  if (git.isRepo === false || (!changed && git.isRepo !== true)) parts.push("未统计文件改动");
+  if (run.towerKey) {
+    const files = run.delivery?.files;
+    const state = run.appliedAt ? '已应用至原项目' : run.cleanedAt ? '已清理，未应用' :
+      run.status !== 'done' || !run.delivery ? '未应用，请核对' :
+        run.delivery.blocked ? '仅供预览，未应用' : '等待验收，未应用';
+    parts.push('Tower 副本' + (Array.isArray(files) ? ' ' + files.length + ' 个文件' : '') + ' · ' + state);
+    if (changed) parts.push('原项目另有 ' + changed + ' 个文件改动');
+  }
+  else if (git.statusUnavailable || git.isRepo === false || (!changed && git.isRepo !== true)) parts.push("未统计文件改动");
   else parts.push(changed > 0 ? `${changed} 个文件改动` : "无文件改动");
   const label = { failed: "执行失败", stopped: "已被中断", timeout: "超时中断" }[run.status] || "已结束";
   const exitCode = Number.isFinite(run.exitCode) ? `（退出码 ${run.exitCode}）` : "";

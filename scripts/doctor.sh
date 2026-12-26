@@ -10,8 +10,6 @@ export PATH="${PATH:-/usr/bin:/bin}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/lo
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LIB="${ROOT}/skills/kimi/scripts/kimi-lib.mjs"
-RUNNER="${ROOT}/skills/kimi/scripts/run-kimi.mjs"
-HOOK="${ROOT}/skills/kimi/scripts/telemetry-hook.mjs"
 KIMI_HOME="${KIMI_CODE_HOME:-${HOME}/.kimi-code}"
 CONFIG_FILE="${KIMI_HOME}/config.toml"
 LOCAL_ENDPOINT="${KIMI_LOCAL_ENDPOINT:-http://127.0.0.1:8001/v1/models}"
@@ -59,12 +57,23 @@ fi
 # ---------------------------------------------------------------------------
 section "2. 插件脚本语法"
 if command -v node >/dev/null 2>&1; then
-  for script in "$LIB" "$RUNNER" "$HOOK" "$ROOT/skills/kimi/scripts/effort.mjs" \
-    "$ROOT/skills/kimi/scripts/update-check.mjs" "$ROOT/skills/kimi/scripts/update-plugin.mjs" \
-    "$ROOT/skills/kimi/scripts/task-events.mjs" "$ROOT/skills/kimi/scripts/run-patches.mjs" \
-    "$ROOT/sidecars/kimi-console/activity.mjs" "$ROOT/sidecars/kimi-console/diff.mjs" \
-    "$ROOT/scripts/prepare-install.mjs" "$ROOT/sidecars/kimi-console/history-worker.mjs" \
-    "$ROOT/sidecars/kimi-console/server.mjs" "$ROOT/sidecars/kimi-console/handoff.mjs" "$ROOT/sidecars/kimi-console/console.js"; do
+  if node -e 'process.exit(typeof WebSocket==="function" ? 0 : 1)'; then
+    ok "Node 支持 KAP WebSocket，Swarm / Tower 在派活前另行核验 CLI 能力"
+  else
+    warn "高级模式需要原生 WebSocket（建议 Node.js 24），普通模式不受影响"
+  fi
+  if CHECK=$(node "$ROOT/scripts/check-release.mjs" --source-only 2>&1); then
+    ok "$CHECK"
+  else
+    fail "文件清单或界面组装错误 $(one_line "$CHECK")"
+  fi
+  if command -v trash >/dev/null 2>&1; then
+    ok "支持将协作文件和普通日志移入废纸篓"
+  else
+    warn "未找到 trash，将保留协作文件和超龄日志"
+  fi
+  for script in "$ROOT"/skills/kimi/scripts/*.mjs "$ROOT"/sidecars/kimi-console/*.mjs \
+    "$ROOT"/sidecars/kimi-console/*.js "$ROOT"/scripts/*.mjs; do
     if [ -f "$script" ]; then
       if node --check "$script" >/dev/null 2>&1; then ok "语法正确：${script#"${ROOT}"/}"; else fail "语法错误：${script#"${ROOT}"/}"; fi
     else

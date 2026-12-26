@@ -781,7 +781,33 @@ test('异常退出后只回收已结束任务的独立配置，保留仍在运�
   assert.equal(fs.readFileSync(cfg, 'utf8'), source);
 });
 
-test('trash 不可用时仍清理超龄任务日志', () => {
+test('日志轮换按普通任务日志计数，忽略其他文件、同名目录和链接', () => {
+  const dir = path.join(temp, 'prune-logs-types');
+  const bin = path.join(dir, 'bin'), logs = path.join(dir, 'antigravity-kimi-logs');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(logs, { recursive: true });
+  const calls = path.join(dir, 'trash-candidates');
+  fs.writeFileSync(path.join(bin, 'trash'), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$RECORD_TRASH"\n', { mode: 0o755 });
+  for (let i = 0; i <= 90; i++) {
+    const file = path.join(logs, `run-test-${i}.stderr.log`);
+    fs.writeFileSync(file, '');
+    const time = new Date(1700000000000 + i * 1000);
+    fs.utimesSync(file, time, time);
+  }
+  const folder = path.join(logs, 'run-original.patches.json');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, 'notes'), 'keep');
+  fs.utimesSync(folder, 1600000000, 1600000000);
+  fs.symlinkSync(folder, path.join(logs, 'run-link.stream.jsonl'));
+  fs.writeFileSync(path.join(logs, 'notes.md'), 'manual');
+  const result = run(['run', workspace, '--conv-id', 'conv-logs-types', '--model', UNSUPPORTED, '--permission', 'auto', '--prompt', '日志'], {
+    KIMI_COLLABORATOR_STATE_HOME: dir, RECORD_TRASH: calls, PATH: `${bin}:${process.env.PATH}`,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').map(f => path.basename(f)), ['run-test-0.stderr.log']);
+});
+
+test('trash 不可用时保留超龄任务日志并提示，不影响本次任务', () => {
   const dir = path.join(temp, 'prune-logs');
   const bin = path.join(dir, 'bin');
   const logs = path.join(dir, 'antigravity-kimi-logs');
@@ -799,7 +825,8 @@ test('trash 不可用时仍清理超龄任务日志', () => {
     PATH: `${bin}:${process.env.PATH}`,
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.existsSync(path.join(logs, 'run-old-0.stream.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(logs, 'run-old-0.stream.jsonl')), true);
+  assert.match(JSON.stringify(result), /旧日志已移入废纸篓/);
   assert.equal(fs.existsSync(path.join(logs, 'run-old-90.stream.jsonl')), true);
 });
 
@@ -1117,4 +1144,46 @@ test('status 能补采监督退出后落盘的 CLI 错误，但不会把普通�
   assert.equal(replay().status, 'orphaned');
   fs.unlinkSync(recovered.stderrFile);
   assert.equal(replay().status, 'orphaned');
+});
+test('无法读取配置时区分宿主权限与配置语法错误', () => {
+  const hook=path.join(temp,'config-permission.cjs');
+  fs.writeFileSync(hook,`const fs=require('node:fs');const read=fs.readFileSync;
+    fs.readFileSync=function(p,...args){if(String(p).endsWith('/config.toml')) throw Object.assign(Error('denied'),{code:process.env.TEST_DENIAL});return read.call(fs,p,...args)}`);
+  for(const code of ['EPERM','EACCES']){
+    const result=run(['run',workspace,'--model',SUPPORTED,'-p','test'],{NODE_OPTIONS:'--require='+JSON.stringify(hook),TEST_DENIAL:code});
+    assert.equal(result.data.blocked.code,'KIMI_CONFIG_PERMISSION',result.stderr);
+    assert.match(result.data.blocked.hint,/沙箱/);
+    assert.doesNotMatch(result.data.blocked.hint,/语法错误/);
+  }
+});
+
+test('重试时必须仍能沿用失败子任务所属会话，禁止静默降级到新会话', () => {
+  const isolated = fs.mkdtempSync(path.join(temp, 'retry-'));
+  const dir = path.join(isolated, 'sessions/group/session_retry');
+  fs.mkdirSync(path.join(dir, 'agents/main'), { recursive: true });
+  const wire = path.join(dir, 'agents/main/wire.jsonl');
+  const sessions = path.join(isolated, 'sessions.json');
+  const writeModel = modelAlias => fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias }) + '\n');
+  writeModel(SUPPORTED);
+  fs.writeFileSync(sessions, JSON.stringify([{ id: 'session_retry', workDir: workspace, sessionDir: dir }]));
+  fs.writeFileSync(path.join(isolated, 'config.toml'), CONFIG);
+  const extra = { KIMI_CODE_HOME: isolated, KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessions };
+  const args = [workspace, '--conv-id', 'conv-retry'];
+  const binding = run(['bind', ...args, '--model', SUPPORTED, '--session', 'session_retry', '--execution', 'swarm'], extra).data.binding;
+  assert.equal(binding.sessionId, 'session_retry');
+  const statusFile = path.join(isolated, 'antigravity-kimi-status.json');
+  const saved = JSON.parse(fs.readFileSync(statusFile));
+  const runId = 'run-canceled';
+  const source = { ...binding, runId, status: 'failed', startedAt: 100, finishedAt: 200 };
+  saved.runs[runId] = source;
+  fs.writeFileSync(statusFile, JSON.stringify(saved));
+  const team = path.join(isolated, 'antigravity-teams', runId);
+  fs.mkdirSync(team, { recursive: true });
+  fs.writeFileSync(path.join(team, 'team.json'), JSON.stringify({ ...source,
+    missions: [], interactions: [],
+    tasks: [{ kind: 'subagent', id: 'agent-1', status: 'ended', outcome: 'killed' }] }));
+  writeModel(UNSUPPORTED);
+  const result = run(['run', ...args, '--run-id', runId, '--retry-task', 'agent-1', '-p', 'retry'], extra);
+  assert.equal(result.data.blocked?.code, 'CONTINUATION_CHANGED');
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(statusFile)).runs), [runId]);
 });
