@@ -2,7 +2,7 @@
 
 这份手册面向插件开发和排查；第一次使用请从 [README](../README.md) 开始。侧车、状态文件、派活流程、接口和升级实现见 [实现方案](IMPLEMENTATION.md)。
 
-v0.4.0 增加 `recommend` 及 `--execution normal|swarm|tower`。高级模式使用独立 KAP 服务，权限、档位和历史恢复以 [协作与验收指南](COLLABORATION.md) 为准。
+命令行支持 `recommend` 及 `--execution normal|swarm|tower`。高级模式使用独立 KAP 服务，权限、档位和历史恢复以 [协作与验收指南](COLLABORATION.md) 为准。
 
 所有模式都对 CLI 及子进程启用[工作区写入限制](COLLABORATION.md#写入范围)。缺少可执行的隔离工具时返回 `WRITE_FENCE`。协作任务可用 `--budget <整数>` 和 `--budget-basis net|total`。触发预算保护时检查 `KAP_BUDGET`、`run.team.budgetUsed` 和 `run.team.usageIncomplete`，不要自动重试或增加预算。
 
