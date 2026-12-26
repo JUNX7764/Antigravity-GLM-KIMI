@@ -23,7 +23,7 @@
 
 import { fileURLToPath } from "node:url";
 import { settings, recommendation, snapshot } from "./collaboration.mjs";
-import { fencedCommand, fenceProgram, isKimiWrapper, signalLinuxSession } from "./write-fence.mjs";
+import { fencedCommand, fenceProgram, isKimiWrapper, signalLinuxSession, reapRunTemps } from "./write-fence.mjs";
 import { moveToTrash } from "./runtime.mjs";
 import { checkBase, inspectBase, isTowerCopy, hasNewerTowerRun } from "./tower-workspace.mjs";
 const teamRunner=fileURLToPath(new URL('./collaboration-runner.mjs',import.meta.url));
@@ -553,6 +553,7 @@ async function cmdRun(options, positionals) {
     return blocked("WORKSPACE_NOT_FOUND", `工作区目录不存在：${workspace || "(空)"}`, "请把项目目录作为 run 的第一个参数（目录需已存在）。");
   }
   reapTaskHomes();
+  reapRunTemps();
   reconcileRuns();
   const loadedConfig = loadKimiConfig();
   if (!loadedConfig.config) return loadedConfig.fail();
@@ -957,6 +958,9 @@ async function cmdRun(options, positionals) {
         return;
       }
       child = advanced ? spawn(process.execPath,[teamRunner,runId],{cwd:workspace,detached:true,stdio:['pipe',outFd,errFd],env:childEnv}) : spawn(command.bin, command.args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: command.env });
+      if (command && child.pid) {
+        try { command.mark(child.pid); } catch { /* 运行结束时会直接清理临时目录 */ }
+      }
       if (taskHome && child.pid) {
         try { taskHome.mark(child.pid); }
         catch { warnings.push("无法更新独立配置的进程记录，任务结束时将尝试清理。"); }

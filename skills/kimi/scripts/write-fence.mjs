@@ -3,12 +3,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import childProcess from 'node:child_process';
-import { paths, sameDir, moveToTrash } from './runtime.mjs';
+import { paths, sameDir, trashOrRemove, readJsonSafe, isPidAlive, KIMI_HOME_LINKS } from './runtime.mjs';
 
 // Files visible to Kimi through a private profile. Policies below only permit
 // writes to the work area, session data and the task's disposable runtime.
-const userFiles = ['config.toml', 'sessions', 'locks', 'skills', 'agents', 'plugins', 'credentials',
-  'mcp.json', 'hooks', 'device_id', 'region', 'AGENTS.md', 'rules'];
+const userFiles = ['config.toml', ...KIMI_HOME_LINKS];
+const runPrefix = 'kimi-run-';
+const runOwnerFile = '.run-owner.json';
 
 function subdirectory(root, name) {
   const target = path.join(root, name);
@@ -18,14 +19,31 @@ function subdirectory(root, name) {
   return target;
 }
 
-function macPolicy(dirs, denied) {
+function writableFile(root, name) {
+  const target = path.join(root, name);
+  let info = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!info) {
+    try {
+      const fd = fs.openSync(target, 'wx', 0o600);
+      fs.closeSync(fd);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    info = fs.lstatSync(target, { throwIfNoEntry: false });
+  }
+  if (!info?.isFile() || fs.realpathSync(target) !== target)
+    throw Error('Kimi 运行文件不应指向其他位置，已停止派活。');
+  return target;
+}
+
+function macPolicy(dirs, denied, files = []) {
   const args = [];
   const match = (kind, file) => {
     const id = 'P' + args.length;
     args.push('-D', id + '=' + file);
     return '(' + kind + ' (param "' + id + '"))';
   };
-  const allow = dirs.map(d => match('subpath', d));
+  const allow = [...dirs.map(d => match('subpath', d)), ...files.map(f => match('literal', f))];
   const deny = denied.map(d => match('subpath', d));
   // Supply every path as data. Spaces, quotes and parentheses are valid filenames.
   args.push('-p', '(version 1)(allow default)(deny file-write*)' +
@@ -34,12 +52,12 @@ function macPolicy(dirs, denied) {
   return args;
 }
 
-function linuxPolicy(dirs, denied, service = false) {
+function linuxPolicy(dirs, denied, service = false, files = []) {
   // Keep the bwrap monitor outside the application's process group. The KAP
   // service belongs to its runner, but normal jobs may outlive their supervisor.
   const args = ['--ro-bind', '/', '/', '--dev', '/dev', '--new-session'];
   if (service) args.push('--die-with-parent');
-  for (const name of dirs) args.push('--bind', name, name);
+  for (const name of [...dirs, ...files]) args.push('--bind', name, name);
   for (const name of denied) args.push('--ro-bind', name, name);
   return [...args, '--'];
 }
@@ -74,11 +92,20 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
   const state = fs.realpathSync(stateHome);
   const source = fs.realpathSync(env.KIMI_CODE_HOME || root);
   const writable = [dir, ...['sessions', 'locks', 'logs'].map(name => subdirectory(root, name))];
+  const writableFiles = [writableFile(root, 'session_index.jsonl')];
   const denied = original ? [original.workspace, original.base.common].map(p => fs.realpathSync(p)) : [];
   if (denied.some(protectedPath => sameDir(protectedPath, dir) || dir.startsWith(protectedPath + path.sep)))
     throw Error('执行副本不能位于受保护的原项目内。');
-  const temp = fs.mkdtempSync(path.join(subdirectory(state, '.tmp'), 'kimi-run-'));
+  const temp = fs.mkdtempSync(path.join(subdirectory(state, '.tmp'), runPrefix));
+  const ownerPath = path.join(temp, runOwnerFile);
   let configFd;
+  let configIdentity = null;
+  const writeOwner = (childPid) =>
+    fs.writeFileSync(
+      ownerPath,
+      JSON.stringify({ name: path.basename(temp), supervisor: process.pid, child: childPid, configIdentity }),
+      { mode: 0o600 },
+    );
   const cleanup = () => {
     if (configFd !== undefined) {
       // The descriptor always points at our own file, even after a rename.
@@ -86,9 +113,11 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
       catch { return false; }
       finally { fs.closeSync(configFd); configFd = undefined; }
     }
-    return moveToTrash(temp, 10000);
+    return trashOrRemove(temp, 10000);
   };
   try {
+    writeOwner(null);
+    denied.push(ownerPath);
     writable.push(temp);
     if (args[0] === 'web' && process.platform === 'darwin') {
       // The CLI extracts 32 MB of static UI files on every cold start. Reuse
@@ -102,25 +131,88 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
     const runtime = subdirectory(temp, 'runtime');
     for (const name of userFiles) {
       if (profile && name === 'config.toml') continue;
-      const src = path.join(source, name);
+      let src = path.join(source, name);
+      if (name !== 'config.toml' && !fs.existsSync(src) && source !== root) src = path.join(root, name);
       if (fs.existsSync(src)) fs.symlinkSync(src, path.join(runtime, name));
     }
     if (profile) {
       const config = path.join(runtime, 'config.toml');
       configFd = fs.openSync(config, 'wx', 0o600);
+      const info = fs.fstatSync(configFd);
+      configIdentity = `${info.dev}:${info.ino}`;
       fs.writeFileSync(configFd, profile.text);
+      writeOwner(null);
       denied.push(config);
     }
-    const policy = process.platform === 'darwin' ? macPolicy(writable, denied) : linuxPolicy(writable, denied, args[0] === 'web');
+    const policy = process.platform === 'darwin'
+      ? macPolicy(writable, denied, writableFiles)
+      : linuxPolicy(writable, denied, args[0] === 'web', writableFiles);
     return {
       bin: program, args: [...policy, bin, ...args],
       env: { ...env, ...profile?.env, KIMI_CODE_HOME: runtime, TMPDIR: temp + path.sep, TEMP: temp, TMP: temp,
         XDG_CACHE_HOME: temp, ...(args[0] === 'web' ? { HOME: temp } : {}) },
+      mark: writeOwner,
       cleanup,
     };
   } catch (e) {
     cleanup();
     throw e;
+  }
+}
+
+export function reapRunTemps() {
+  const { stateHome } = paths();
+  if (!fs.existsSync(stateHome)) return;
+  let tmpRoot;
+  try {
+    tmpRoot = path.join(fs.realpathSync(stateHome), '.tmp');
+    if (!fs.lstatSync(tmpRoot, { throwIfNoEntry: false })?.isDirectory() || fs.realpathSync(tmpRoot) !== tmpRoot)
+      return;
+  } catch {
+    return;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(tmpRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(runPrefix)) continue;
+    const dir = path.join(tmpRoot, entry.name);
+    try {
+      if (!fs.lstatSync(dir).isDirectory()) continue;
+      const owner = readJsonSafe(path.join(dir, runOwnerFile));
+      if (
+        !owner ||
+        owner.name !== entry.name ||
+        !Number.isInteger(owner.supervisor) ||
+        owner.supervisor <= 0 ||
+        (owner.child !== null && (!Number.isInteger(owner.child) || owner.child <= 0)) ||
+        isPidAlive(owner.supervisor) ||
+        (owner.child && isPidAlive(owner.child))
+      )
+        continue;
+      if (typeof owner.configIdentity === 'string' && owner.configIdentity) {
+        const config = path.join(dir, 'runtime', 'config.toml');
+        if (fs.existsSync(config)) {
+          let fd;
+          try {
+            fd = fs.openSync(config, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            const info = fs.fstatSync(fd);
+            if (!info.isFile() || info.nlink !== 1 || `${info.dev}:${info.ino}` !== owner.configIdentity) continue;
+            fs.ftruncateSync(fd, 0);
+          } catch {
+            continue;
+          } finally {
+            if (fd !== undefined) fs.closeSync(fd);
+          }
+        }
+      }
+      trashOrRemove(dir, 10000);
+    } catch {
+      // 保留异常或无权处理的目录
+    }
   }
 }
 

@@ -57,6 +57,41 @@ jobs:
       - name: Run all tests with Chromium and reject skips
         run: bash scripts/test-full.sh
 
+  macos-unit:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify release inputs in a clean checkout
+        run: node scripts/check-release.mjs --clean
+      - name: Run non-browser unit tests on macOS
+        run: |
+          node --test --test-reporter=tap \
+            tests/kimi-fence.test.mjs \
+            tests/kimi-install.test.mjs \
+            tests/kimi-lib.test.mjs \
+            tests/kimi-meter.test.mjs \
+            tests/kimi-run.test.mjs \
+            tests/kimi-stop.test.mjs \
+            tests/kimi-team.test.mjs \
+            tests/kimi-update.test.mjs | awk '
+            { print }
+            /^# tests [1-9][0-9]*$/ { tested=$3 }
+            /^# pass [0-9]+$/ { passed=$3 }
+            /^# skipped 0$/ { complete=1 }
+            END {
+              if (!tested || tested != passed || !complete) {
+                print "macOS 单元测试未全部通过或存在跳过项。" > "/dev/stderr"
+                exit 1
+              }
+            }'
+
   kap:
     # Exercise the native macOS sandbox on release tags and manual rehearsals.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

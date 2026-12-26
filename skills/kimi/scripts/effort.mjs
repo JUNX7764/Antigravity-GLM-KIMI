@@ -10,6 +10,7 @@ import {
   trashOrRemove,
   kimiBin,
   isPidAlive,
+  KIMI_HOME_LINKS,
   taskConfigText,
   effortIsolationReason,
   readSessionThinkingEffort,
@@ -267,9 +268,9 @@ export function createTaskHome(config, model, effort) {
       { mode: 0o600 }
     );
   try {
-    for (const name of ['sessions', 'locks', 'skills', 'agents', 'plugins', 'credentials', 'mcp.json', 'hooks']) {
+    for (const name of KIMI_HOME_LINKS) {
       const source = path.join(home, name);
-      if (name === 'sessions' || name === 'locks') fs.mkdirSync(source, { recursive: true, mode: 0o700 });
+      if (name === 'sessions' || name === 'locks' || name === 'logs') fs.mkdirSync(source, { recursive: true, mode: 0o700 });
       if (fs.existsSync(source))
         fs.symlinkSync(source, path.join(dir, name), fs.statSync(source).isDirectory() ? 'dir' : 'file');
     }

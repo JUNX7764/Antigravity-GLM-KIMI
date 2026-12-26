@@ -112,7 +112,7 @@ export class Budget {
   constructor({ budget = 0, budgetBasis = 'net' }) {
     this.limit = budget;
     this.basis = budgetBasis;
-    this.spent = this.reserved = this.missing = this.pending = this.blocked = 0;
+    this.spent = this.reserved = this.missing = this.pending = this.blocked = this.upstreamErrors = 0;
     this.records = [];
     this.waiters = new Set();
   }
@@ -165,11 +165,16 @@ export class Budget {
     }
     return this.fault ? this.refuse(this.fault) : null;
   }
-  settle(ticket, actual) {
+  settle(ticket, actual, { upstreamError = false } = {}) {
     if (ticket.settled) return;
     ticket.settled = true;
     this.pending--;
     this.reserved -= ticket.amount;
+    if (upstreamError) {
+      this.upstreamErrors++;
+      this.wake();
+      return;
+    }
     if (!actual) {
       this.missing++;
       if (this.limit) this.fault ||= missing;

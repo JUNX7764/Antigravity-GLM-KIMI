@@ -25,6 +25,9 @@ export class Kap {
     // collaboration runner receives a group-wide stop during receipt draining.
     const p = this.child = spawn(command.bin, command.args,
       { env: command.env, cwd: this.cwd, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform === 'linux' });
+    if (p.pid) {
+      try { command.mark(p.pid); } catch { /* 服务关闭时会直接清理临时目录 */ }
+    }
     this.closed = new Promise((resolve) => {
       p.once('close', resolve);
       p.once('error', resolve);

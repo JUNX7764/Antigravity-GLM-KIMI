@@ -8,6 +8,11 @@ export const DEFAULT_PERMISSION = "auto";
 export const PERMISSION_MODES = Object.freeze(["yolo", "auto"]);
 export const STATUS_SCHEMA_VERSION = 1;
 export const MAX_TRACKED_RUNS = 30;
+export const KIMI_HOME_LINKS = Object.freeze([
+  "sessions", "locks", "logs", "session_index.jsonl",
+  "skills", "agents", "plugins", "credentials",
+  "mcp.json", "hooks", "device_id", "region", "AGENTS.md", "rules",
+]);
 
 // ---------------------------------------------------------------------------
 // 路径
@@ -118,14 +123,25 @@ export function moveToTrash(targets, timeout = 4000) {
 }
 
 // Kept for the disposable, private CLI probe and session configuration only.
-export function trashOrRemove(targets) {
+export function trashOrRemove(targets, timeout = 4000) {
   const list = (Array.isArray(targets) ? targets : [targets]).filter(target => typeof target === "string" && target);
-  if (moveToTrash(list)) return true;
+  if (moveToTrash(list, timeout)) return true;
   try {
     for (const target of list) fs.rmSync(target, { recursive: true, force: true });
     return true;
   } catch {
     return false;
+  }
+}
+
+export function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
   }
 }
 

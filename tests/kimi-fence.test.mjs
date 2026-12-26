@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import childProcess, { spawnSync } from 'node:child_process';
-import { fenceProgram, fencedCommand } from '../skills/kimi/scripts/write-fence.mjs';
+import { fenceProgram, fencedCommand, reapRunTemps } from '../skills/kimi/scripts/write-fence.mjs';
 import { Kap } from '../skills/kimi/scripts/kap-client.mjs';
 import { moveToTrash } from '../skills/kimi/scripts/runtime.mjs';
 
@@ -46,14 +46,19 @@ test('普通任务的子进程可写项目和临时目录，禁止直接写入�
   fs.writeFileSync(outside, 'original');
   fs.symlinkSync(outside, path.join(workspace, 'linked'));
   const args = ['-e', String.raw`
-    const fs = require('node:fs'), child = require('node:child_process');
+    const fs = require('node:fs'), path = require('node:path'), child = require('node:child_process');
     const denied = f => require('node:assert/strict').throws(f, /EPERM|EACCES|EXDEV|EROFS/);
     fs.writeFileSync('inside', 'ok');
     fs.writeFileSync(process.env.TMPDIR + '/scratch', 'ok');
+    fs.writeFileSync(process.env.KIMI_CODE_HOME + '/logs/task.log', 'logged');
+    fs.appendFileSync(process.env.KIMI_CODE_HOME + '/session_index.jsonl', '{"sessionId":"s1"}\n');
+    const runTemp = path.dirname(process.env.KIMI_CODE_HOME);
+    denied(() => fs.writeFileSync(path.join(runTemp, '.run-owner.json'), '{}'));
     denied(() => fs.writeFileSync('../new', 'escaped'));
     denied(() => fs.writeFileSync('linked', 'escaped'));
     denied(() => fs.renameSync('inside', '../outside'));
     denied(() => fs.writeFileSync(process.env.KIMI_CODE_HOME + '/config.toml', 'escaped'));
+    denied(() => fs.writeFileSync(${JSON.stringify(path.join(home, 'extra.txt'))}, 'escaped'));
     const shell = child.spawnSync('/bin/sh', ['-c', 'printf allowed > nested && printf no > ../outside']);
     require('node:assert/strict').ok(shell.status > 0);
   `];
@@ -63,12 +68,55 @@ test('普通任务的子进程可写项目和临时目录，禁止直接写入�
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.readFileSync(path.join(workspace, 'inside'), 'utf8'), 'ok');
     assert.equal(fs.readFileSync(path.join(workspace, 'nested'), 'utf8'), 'allowed');
+    assert.equal(fs.readFileSync(path.join(home, 'logs', 'task.log'), 'utf8'), 'logged');
+    assert.equal(fs.readFileSync(path.join(home, 'session_index.jsonl'), 'utf8'), '{"sessionId":"s1"}\n');
+    assert.equal(fs.existsSync(path.join(home, 'extra.txt')), false);
     assert.equal(fs.readFileSync(outside, 'utf8'), 'original');
     assert.equal(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'), 'original');
     assert.equal(fs.existsSync(path.join(base, 'new')), false);
   } finally {
     command.cleanup();
   }
+});
+
+test('reapRunTemps 回收已退出任务的临时目录并清零配置，保留存活任务与被替换文件，无 trash 仍能清理', t => {
+  const { workspace, base, state } = fixture(t);
+  const bin = path.join(base, 'no-trash');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'trash'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; });
+
+  const dead = fencedCommand(process.execPath, ['-v'], process.env, workspace, null, { text: 'secret-dead' });
+  const live = fencedCommand(process.execPath, ['-v'], process.env, workspace, null, { text: 'secret-live' });
+  const replaced = fencedCommand(process.execPath, ['-v'], process.env, workspace, null, { text: 'secret-old' });
+  const deadDir = path.dirname(dead.env.KIMI_CODE_HOME);
+  const liveDir = path.dirname(live.env.KIMI_CODE_HOME);
+  const replacedDir = path.dirname(replaced.env.KIMI_CODE_HOME);
+
+  const writeFakeOwner = (dir, patch) => {
+    const file = path.join(dir, '.run-owner.json');
+    const owner = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...owner, ...patch }));
+  };
+  writeFakeOwner(deadDir, { supervisor: 999999, child: null });
+  live.mark(process.pid);
+  writeFakeOwner(replacedDir, { supervisor: 999999, child: null });
+  const replacedConfig = path.join(replaced.env.KIMI_CODE_HOME, 'config.toml');
+  fs.renameSync(replacedConfig, replacedConfig + '.orig');
+  fs.writeFileSync(replacedConfig, 'replacement');
+
+  reapRunTemps();
+  assert.equal(fs.existsSync(deadDir), false, '已退出任务的 kimi-run 目录应在无 trash 时被清理');
+  assert.equal(fs.existsSync(liveDir), true, '存活任务的 kimi-run 目录应保留');
+  assert.equal(fs.existsSync(replacedDir), true, '被替换 config.toml 的目录不应被误删');
+  assert.equal(fs.readFileSync(replacedConfig, 'utf8'), 'replacement');
+
+  assert.equal(live.cleanup(), true);
+  assert.equal(fs.existsSync(liveDir), false, 'cleanup 在无 trash 时应清理私有临时目录');
+  assert.equal(replaced.cleanup(), true);
+  assert.equal(fs.readdirSync(path.join(state, '.tmp')).length, 0);
 });
 
 test('关闭 KAP 时等待服务完成清理，确认实际进程退出', async t => {

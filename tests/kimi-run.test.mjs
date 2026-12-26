@@ -39,7 +39,7 @@ model = "m4"
 `;
 
 before(() => {
-  temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-run-regression-'));
+  temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-run-regression-')));
   home = path.join(temp, 'home');
   state = path.join(temp, 'state');
   workspace = path.join(temp, 'workspace');
@@ -727,6 +727,37 @@ test('CLI 更换后二次检测原生参数，参数通过 -p 校验后不再创
   const last = profiles().at(-1);
   assert.equal(last.home, data);
   assert.equal(last.args[last.args.indexOf('--effort') + 1], 'low');
+});
+
+test('OpenAI 独立配置模式保留 AGENTS.md、rules、device_id、region 并把 logs 落回真实 home', () => {
+  const { data, dir, extra } = openAIContext('config-home-links');
+  fs.writeFileSync(path.join(data, 'AGENTS.md'), 'team rules');
+  fs.mkdirSync(path.join(data, 'rules'));
+  fs.writeFileSync(path.join(data, 'rules', 'base.md'), 'rule body');
+  fs.writeFileSync(path.join(data, 'device_id'), 'dev-123');
+  fs.writeFileSync(path.join(data, 'region'), 'cn');
+  const bin = path.join(dir, 'kimi');
+  const check = String.raw`
+if (args.includes('test/model') || args.includes('kimi-code/k3')) {
+  const root = process.env.KIMI_CODE_HOME;
+  const assert = require('node:assert/strict');
+  assert.equal(fs.readFileSync(root + '/AGENTS.md', 'utf8'), 'team rules');
+  assert.equal(fs.readFileSync(root + '/rules/base.md', 'utf8'), 'rule body');
+  assert.equal(fs.readFileSync(root + '/device_id', 'utf8'), 'dev-123');
+  assert.equal(fs.readFileSync(root + '/region', 'utf8'), 'cn');
+  fs.mkdirSync(root + '/logs', { recursive: true });
+  fs.writeFileSync(root + '/logs/config-mode.log', 'written');
+  console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'session_links' }));
+  return;
+}
+`;
+  const script = fs.readFileSync(env.KIMI_BIN, 'utf8').replace('const args = process.argv.slice(2);', (m) => m + check);
+  fs.writeFileSync(bin, script, { mode: 0o755 });
+  extra.KIMI_BIN = bin;
+  const result = run(['run', workspace, '--model', SUPPORTED, '--effort', 'low', '--prompt', 'links'], extra);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.data.run.effortMode, 'config');
+  assert.equal(fs.readFileSync(path.join(data, 'logs', 'config-mode.log'), 'utf8'), 'written');
 });
 
 test('OpenAI 线路实测新会话和续聊分别能否换档，复用缓存并在 CLI 更新时重新检测', () => {

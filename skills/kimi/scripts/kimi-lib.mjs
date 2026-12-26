@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { observeTask, taskNotice, taskSummary } from "./task-events.mjs";
 import {
   DEFAULT_MODEL, DEFAULT_PERMISSION, PERMISSION_MODES, STATUS_SCHEMA_VERSION, MAX_TRACKED_RUNS,
+  KIMI_HOME_LINKS, isPidAlive,
   paths, normalizeWorkspace, sameDir, isSameWorkspace, workspaceKey, normalizeConvId, isTable,
   str, toInt, readJsonSafe, stripBom, oneLine, sleepSync, formatContextSize, kimiBin,
   cliMetadataDir,
@@ -44,6 +45,7 @@ import { gitSnapshot, summarizeRunGit } from "./workspace-git.mjs";
 // Keep the public API stable for the CLI, sidecar, hooks and existing consumers.
 export {
   DEFAULT_MODEL, DEFAULT_PERMISSION, PERMISSION_MODES, STATUS_SCHEMA_VERSION, MAX_TRACKED_RUNS,
+  KIMI_HOME_LINKS, isPidAlive,
   kimiHome, paths, normalizeWorkspace, sameDir, isSameWorkspace, workspaceKey, normalizeConvId,
   isTable, str, trashOrRemove, toInt, readJsonSafe, stripBom, truncate, oneLine, sleepSync,
   formatContextSize, formatDuration, kimiBin, cliMetadataDir,
@@ -608,17 +610,6 @@ export function pruneConversations(status, max = 200) {
 // ---------------------------------------------------------------------------
 // 进程与锁文件（同工作区并发检测）
 // ---------------------------------------------------------------------------
-
-export function isPidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (error) {
-    return error.code === "EPERM";
-  }
-}
 
 const psArgs = ["-axo", "pid=,ppid=,pgid=,command="];
 const psOptions = { encoding: "utf8", timeout: 8000, maxBuffer: 32 * 1024 * 1024 };

@@ -10,7 +10,7 @@ import { detectEffortSupport, effortMode, reapTaskHomes } from '../../skills/kim
 import { control, historyFor, teamData, startTeam } from './team-api.mjs';
 import { renderConsole } from './page.mjs';
 import { poolModels } from '../../skills/kimi/scripts/collaboration.mjs';
-import { fenceProgram } from '../../skills/kimi/scripts/write-fence.mjs';
+import { fenceProgram, reapRunTemps } from '../../skills/kimi/scripts/write-fence.mjs';
 import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
 import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
 
@@ -174,6 +174,7 @@ function reconciledStatus() {
   if (lib.selectOrphanCandidates(state).length) {
     lib.reconcileRuns();
     reapTaskHomes();
+    reapRunTemps();
     state = lib.readStatus();
   }
   return state;

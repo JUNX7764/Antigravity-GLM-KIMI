@@ -10,10 +10,10 @@ import { Budget, ReceiptReader } from './metering.mjs';
 const maxRequest = 16 * 1024 * 1024;
 const receiptGrace = 5000;
 
-function reject(res, code, message = '本机计量请求被拒绝') {
+function reject(res, code, message = '本机计量请求被拒绝', extraHeaders = {}) {
   if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) return res.destroy();
-  res.writeHead(code, { 'Content-Type': 'application/json', Connection: 'close' });
+  res.writeHead(code, { ...extraHeaders, 'Content-Type': 'application/json', Connection: 'close' });
   res.end(JSON.stringify({ error: { type: 'request_error', message } }));
 }
 
@@ -44,9 +44,20 @@ function headersFor(req, route, body) {
 async function relay(request, downstream, signal) {
   const [response] = await once(request, 'response');
   if (response.statusCode < 200 || response.statusCode >= 300 || response.aborted) {
+    const code = response.statusCode;
+    const retryAfter = response.headers['retry-after'];
+    const aborted = response.aborted;
     response.destroy();
-    reject(downstream, 400, '服务商请求失败，HTTP ' + response.statusCode);
-    return;
+    const safeUpstreamError = !aborted && code >= 400 && code <= 599;
+    const extraHeaders = {};
+    if (safeUpstreamError && typeof retryAfter === 'string') {
+      const value = retryAfter.trim();
+      if (/^\d{1,6}$/.test(value) || /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+        extraHeaders['Retry-After'] = value;
+      }
+    }
+    reject(downstream, safeUpstreamError ? code : 400, '服务商请求失败，HTTP ' + code, extraHeaders);
+    return safeUpstreamError ? { upstreamError: true, statusCode: code } : undefined;
   }
   const type = response.headers['content-type'] || '';
   const sse = /^text\/event-stream\b/i.test(type);
@@ -144,7 +155,8 @@ export class RequestMeter {
       clearTimeout(timer);
       this.upstream.delete(request);
       request?.destroy();
-      this.budget.settle(ticket, actual);
+      const upstreamError = Boolean(actual?.upstreamError);
+      this.budget.settle(ticket, upstreamError ? undefined : actual, { upstreamError });
     }
   }
   stop() {

@@ -42,7 +42,7 @@ info "插件目录：${ROOT}"
 info "Kimi home：${KIMI_HOME}"
 
 # ---------------------------------------------------------------------------
-section "1. Node 运行时（需要 >= 18）"
+section "1. Node 运行时（基础运行 >= 18，协作与完整测试 >= 22.4，推荐 24）"
 if command -v node >/dev/null 2>&1; then
   NODE_VER="$(node --version 2>/dev/null | head -n 1)"
   if node -e 'const major = Number(process.versions.node.split(".")[0]); process.exit(major >= 18 ? 0 : 1)' >/dev/null 2>&1; then

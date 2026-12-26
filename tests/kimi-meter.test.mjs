@@ -340,3 +340,73 @@ test('完整用量帧之后上游断线，保留已核实回执且下游仍收�
   assert.equal(result.missing, 0);
   assert.equal(result.total, 1650);
 });
+
+test('上游 429/503 错误透传状态码和安全 Retry-After，不泄露正文、不计缺失且不熔断预算', async t => {
+  const f = await fixture(t, { budget: 3000, respond(res, n) {
+    if (n === 1) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+      res.end(JSON.stringify({ error: { message: 'rate limit ' + key } }));
+    } else if (n === 2) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': 'not-a-valid-delay' });
+      res.end(key);
+    } else if (n === 3) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('down ' + key);
+    } else {
+      events(res);
+    }
+  } });
+  const r1 = await fetch(f.url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + f.profile.env[f.config.providers['fixture.test'].api_key_env], 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const t1 = await r1.text();
+  assert.equal(r1.status, 429);
+  assert.equal(r1.headers.get('retry-after'), '2');
+  assert(!t1.includes(key));
+
+  const r2 = await fetch(f.url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + f.profile.env[f.config.providers['fixture.test'].api_key_env], 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const t2 = await r2.text();
+  assert.equal(r2.status, 429);
+  assert.equal(r2.headers.get('retry-after'), null);
+  assert(!t2.includes(key));
+
+  const r3 = await f.post();
+  assert.equal(r3.status, 503);
+  assert(!r3.text.includes(key));
+
+  assert.equal(f.budget.fault, undefined);
+  assert.equal(f.budget.missing, 0);
+  assert.equal(f.budget.upstreamErrors, 3);
+  assert.equal(f.budget.reserved, 0);
+
+  const ok = await f.post();
+  assert.equal(ok.status, 200);
+  assert.equal(f.budget.spent, 250);
+  assert.equal(f.budget.missing, 0);
+  assert.equal(f.budget.data([]).incomplete, false);
+});
+
+test('meterProfile 移除含明文密钥的非推理 services，保留 oauth service，并在不支持时指明服务商名', () => {
+  const origin = 'http://127.0.0.1:1';
+  const withServices = declaration('openai', 'https://test.invalid/v1') + [
+    '',
+    '[services.search]',
+    'api_key = "service-secret-value"',
+    '[services.storage]',
+    'oauth = { storage = "file", key = "storage-ref" }',
+  ].join('\n');
+  const generated = meterProfile(withServices, options(withServices), origin, {});
+  assert(!generated.profile.text.includes('service-secret-value'));
+  const parsed = parseToml(generated.profile.text);
+  assert.equal(parsed.services?.search, undefined);
+  assert.equal(parsed.services?.storage?.oauth?.key, 'storage-ref');
+
+  const anthropic = declaration('anthropic', 'https://anthropic.invalid/v1');
+  assert.throws(() => meterProfile(anthropic, options(anthropic), origin, {}), /fixture\.test.*anthropic/);
+});
