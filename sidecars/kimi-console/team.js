@@ -165,9 +165,26 @@ function teamRow(key, title, value, tone = '') {
   row.append(header);
   return row;
 }
+function teamError(message = '', field) {
+  const alert = $('teamDialogError');
+  for (const node of $('teamDialogBody').querySelectorAll('[aria-invalid=true]')) {
+    node.removeAttribute('aria-invalid');
+    node.removeAttribute('aria-describedby');
+  }
+  alert.textContent = message;
+  alert.hidden = !message;
+  if (field) {
+    field.setAttribute('aria-invalid', 'true');
+    field.setAttribute('aria-describedby', alert.id);
+    field.focus();
+  }
+}
 function teamDialog(title, content, buttons) {
+  teamError();
+  notice('');
   $('teamDialogTitle').textContent = title;
   $('teamDialogBody').replaceChildren(...content);
+  $('teamDialogBody').scrollTop = 0;
   $('teamDialogFoot').replaceChildren(...buttons);
   openDialog($('teamDialog'));
 }
@@ -232,7 +249,9 @@ function teamControls(entry, team) {
     teamDialog(
       task ? '补充给子任务' : '补充给主控',
       [teamText(task?.name || executionName(team.execution)), input],
-      [teamButton('发送', () => send('steer', { taskId: task?.id, text: input.value }), 'btn btn-primary')],
+      [teamButton('发送', () => input.value.trim()
+        ? send('steer', { taskId: task?.id, text: input.value })
+        : teamError('请输入补充要求', input), 'btn btn-primary')],
     );
   };
   const interaction = (item) => {
@@ -249,37 +268,36 @@ function teamControls(entry, team) {
           teamButton(allow ? '仅允许本次' : '拒绝', () => send('answer', { interactionId: id, allow })),
         );
     } else if (item.kind === 'question') {
-      const answers = [];
-      for (const q of item.request.questions) {
-        body.push(el('p', '', q.question));
+      const fields = [];
+      for (const [index, q] of item.request.questions.entries()) {
+        const label = el('label', '', q.question);
         const select = el('select');
+        select.id = 'teamQuestion' + index;
+        label.htmlFor = select.id;
         select.multiple = !!q.multi_select;
-        for (const o of q.options) select.add(new Option(o.label + ' · ' + (o.description || ''), o.id));
+        for (const o of q.options) select.add(new Option([o.label, o.description].filter(Boolean).join(' · '), o.id));
         select.selectedIndex = -1;
         const other = el('textarea');
         other.placeholder = '或输入其他回答';
-        body.push(select);
+        other.setAttribute('aria-label', q.question + ' · 其他回答');
+        body.push(label, select);
         if (q.allow_other) body.push(other);
-        answers.push(() => {
-          const ids = [...select.selectedOptions].map((o) => o.value);
-          if (!other.value.trim() && !ids.length) throw Error('请回答每个问题');
-          return [
-            q.id,
-            other.value.trim()
-              ? { kind: 'other', text: other.value.trim() }
-              : select.multiple
-                ? { kind: 'multi', option_ids: ids }
-                : { kind: 'single', option_id: ids[0] },
-          ];
-        });
+        fields.push({ id: q.id, select, other });
+        select.onchange = other.oninput = () => {
+          if (select.hasAttribute('aria-invalid') && (other.value.trim() || select.selectedOptions.length)) teamError();
+        };
       }
-      buttons.push(
-        teamButton(
-          '提交回答',
-          () => send('answer', { interactionId: id, answers: Object.fromEntries(answers.map((f) => f())) }),
-          'btn btn-primary',
-        ),
-      );
+      buttons.push(teamButton('提交回答', () => {
+        const answers = Object.create(null);
+        for (const [index, { id: key, select, other }] of fields.entries()) {
+          const ids = [...select.selectedOptions].map(o => o.value);
+          const text = other.value.trim();
+          if (!text && !ids.length) return teamError('请回答第 ' + (index + 1) + ' 个问题', select);
+          answers[key] = text ? { kind: 'other', text } : select.multiple
+            ? { kind: 'multi', option_ids: ids } : { kind: 'single', option_id: ids[0] };
+        }
+        return send('answer', { interactionId: id, answers });
+      }, 'btn btn-primary'));
     } else throw Error('暂不支持此交互，请停止任务并核对会话');
     teamDialog('等待你的决定', body, buttons);
   };
@@ -343,7 +361,8 @@ function paintTeam(entry, { team, newest, dir }) {
   const count = tower
     ? team.missions.length + ' 个任务 · ' + tasks.length + ' 个子 Agent'
     : done + ' / ' + tasks.length + ' 个子任务成功';
-  box.append(el('p', 'team-count', count + (live ? ' · ' + active + ' 个运行中' : '')));
+  const review = team.issues?.total && !live;
+  box.append(el('p', 'team-count', (review ? '待复核 · ' : '') + count + (live ? ' · ' + active + ' 个运行中' : '')));
   if (tasks.length && !tower) {
     const bar = el('progress');
     bar.max = tasks.length;
@@ -354,11 +373,20 @@ function paintTeam(entry, { team, newest, dir }) {
   box.append(
     teamText(
       deliveryStatus(entry) ||
-        team.error ||
+        (review && team.issues.message) || team.error ||
         (team.delivery?.blocked && '仅供预览，无法自动应用。请检查最终 Diff。') ||
         (live || entry.status === 'done' ? team.phase : '已中断，请核对保留的任务记录'),
     ),
   );
+  if (team.issues?.total) {
+    const issues = teamRow('tool-issues', '未成功的操作', team.issues.total + ' 次', 'warn');
+    const items = team.issues.items || [];
+    for (const item of items)
+      issues.append(teamText([item.agent, item.tool, item.reason].join(' · ')));
+    if (team.issues.total > items.length) issues.append(teamText('仅列出前 ' + items.length + ' 次'));
+    box.append(issues);
+    if (team.error && team.error !== team.issues.message) box.append(teamText(team.error));
+  }
   if (team.interactions.length && live)
     for (const item of team.interactions)
       box.append(
@@ -434,12 +462,17 @@ function paintTeam(entry, { team, newest, dir }) {
     box.append(row);
   }
   const usage = team.usage;
+  if (usage?.missing) box.append(teamText('缺少 ' + usage.missing + ' 份服务商回执，实际用量未知。'));
+  if (usage?.pending) box.append(teamText(live
+    ? '等待 ' + usage.pending + ' 份回执' + (usage.reserved ? '，已预留 ' + usage.reserved.toLocaleString() + ' tokens' : '')
+    : '有 ' + usage.pending + ' 份回执未核实，实际用量未知。'));
   if (usage?.rows?.length) {
     const estimated = usage.rows.some((r) => r.source === 'estimated');
     const unknown = usage.rows.some((r) => !r.source || r.source === 'unknown');
     const row = teamRow(
       'usage',
-      '已记录用量' + (estimated ? ' · 含估算' : '') + (unknown ? ' · 来源未标明' : ''),
+      (usage.incomplete || usage.pending ? '已知用量' : '已记录用量') +
+        (estimated ? ' · 含估算' : '') + (unknown ? ' · 来源未标明' : ''),
       usage.total.toLocaleString() + ' tokens',
     );
     if (usage.budgetUsed != null) {
@@ -450,28 +483,30 @@ function paintTeam(entry, { team, newest, dir }) {
             (team.budget ? ' / ' + team.budget.toLocaleString() : '（不限）') +
             ' · ' +
             budgetLabel(team) +
-            '\n缓存读取 ' +
+            '\n' + (usage.cacheUnspecified ? '部分回执未单列缓存，按全部输入计入预算。已知缓存读取 ' : '缓存读取 ') +
             usage.cacheRead.toLocaleString(),
         ),
       );
     }
-    row.append(teamText('仅统计本次有记录的请求，不代表实际账单。'));
+    row.append(teamText(usage.metered ? '已核对 ' + usage.received + ' 份服务商回执，费用以账单为准。'
+      : '仅统计本次有记录的请求，不代表实际账单。'));
     for (const u of usage.rows)
       row.append(
         teamText(
-          [u.agent, u.model, u.source, u.requests + ' 次'].join(' · ') +
+          [u.agent, u.model, u.source === 'provider' ? '服务商' : u.source, u.requests + ' 次'].join(' · ') +
             '\n输入 ' +
             u.input +
             ' · 输出 ' +
             u.output +
             ' · 缓存读 ' +
-            u.read +
+            (u.cacheUnspecified ? '未完整上报' : u.read) +
             ' / 写 ' +
             u.write,
         ),
       );
     box.append(row);
-  } else box.append(teamText('暂无可核实的用量记录'));
+  } else if (usage?.blocked && usage.total === 0) box.append(teamText('本轮未向服务商发送模型请求。'));
+  else if (!usage?.pending && !usage?.missing) box.append(teamText('暂无可核实的用量记录'));
   if (dir) {
     const pathRow = teamRow('path', '独立副本', '查看路径');
     pathRow.append(
@@ -579,7 +614,6 @@ $('startTeam').onclick = () => {
   const input = el('textarea');
   input.placeholder = '输入本次任务、范围和验收要求';
   input.maxLength = 8000;
-  const error = teamText('');
   const submit = teamButton(
     '确认派活',
     async () => {
@@ -587,25 +621,17 @@ $('startTeam').onclick = () => {
         $('teamDialog').close();
         throw Error('绑定已变化，请重新核对');
       }
-      if (!input.value.trim()) {
-        error.textContent = '请填写本次任务';
-        return;
-      }
-      try {
-        const result = await post('/api/team/start', {
-          prompt: input.value,
-          confirm: b.execution,
-          model: b.model,
-          bindingRevision: b.revision,
-        });
-        if (!result.runId) throw Error('未收到运行编号，请核对记录，勿重复发送');
-        $('teamDialog').close();
-        notice('已创建任务 ' + result.runId + '，正在核实执行状态', 'success');
-        await poll();
-      } catch (e) {
-        error.textContent = e.message;
-        throw e;
-      }
+      if (!input.value.trim()) return teamError('请填写本次任务', input);
+      const result = await post('/api/team/start', {
+        prompt: input.value,
+        confirm: b.execution,
+        model: b.model,
+        bindingRevision: b.revision,
+      });
+      if (!result.runId) throw Error('未收到运行编号，请核对记录，勿重复发送');
+      $('teamDialog').close();
+      notice('已创建任务 ' + result.runId + '，正在核实执行状态', 'success');
+      await poll();
     },
     'btn btn-primary',
   );
@@ -621,7 +647,6 @@ $('startTeam').onclick = () => {
           (b.execution === 'tower' ? '子 Agent 会在独立副本内自动执行。' : '子任务共享当前工作区。'),
       ),
       input,
-      error,
     ],
     [submit],
   );

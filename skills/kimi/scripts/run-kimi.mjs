@@ -23,6 +23,7 @@
 
 import { fileURLToPath } from "node:url";
 import { settings, recommendation, snapshot } from "./collaboration.mjs";
+import { fencedCommand, fenceProgram, isKimiWrapper } from "./write-fence.mjs";
 import { moveToTrash } from "./runtime.mjs";
 import { checkBase, inspectBase, isTowerCopy, hasNewerTowerRun } from "./tower-workspace.mjs";
 const teamRunner=fileURLToPath(new URL('./collaboration-runner.mjs',import.meta.url));
@@ -105,7 +106,7 @@ const EXIT_INTERNAL = 4;
 const FLUSH_INTERVAL_MS = 400;
 const TAIL_INTERVAL_MS = 250;
 const HEARTBEAT_MS = 2000;
-const STOP_GRACE_MS = 3000;
+const stopGrace = run => run.execution && run.execution !== 'normal' ? 9000 : 3000;
 const STOP_SETTLE_MS = 1500;
 const MAX_PROMPT_BYTES = 512 * 1024;
 const CLAIM_GRACE_MS = 120000;
@@ -338,7 +339,10 @@ function loadPrompt(options) {
 // 还要核对 stdout 仍指向本次任务独有的日志，避免误停后来启动的同名 CLI。
 function isKimiProcess(run, processes) {
   const proc = processes.find((p) => p.pid === run.pid);
-  if (!proc || proc.pid <= 1 || proc.pgid !== run.pgid || !(run.execution && run.execution!=='normal' ? proc.command.endsWith(teamRunner+' '+run.runId) : isKimiCliCommand(proc.command))) return false;
+  if (!proc || proc.pid <= 1 || proc.pgid !== run.pgid) return false;
+  if (run.execution && run.execution !== 'normal') {
+    if (!proc.command.endsWith(teamRunner + ' ' + run.runId)) return false;
+  } else if (!isKimiCliCommand(proc.command) && !isKimiWrapper(proc.pid, kimiBin())) return false;
   if (run.supervised !== false && isPidAlive(run.supervisorPid)) return proc.ppid === run.supervisorPid;
   if (!run.logFile || proc.pgid !== proc.pid) return false;
   try {
@@ -392,7 +396,8 @@ async function killTree(run, child = null, beginTimeout = null) {
   };
   if (!signal("SIGTERM", processes)) return { ...result, exited: !alive() };
   result.signaled = true;
-  await waitForExit(STOP_GRACE_MS);
+  // A collaboration runner also needs to finish reading late provider usage.
+  await waitForExit(stopGrace(run));
   if (alive()) {
     result.forcedKill = signal("SIGKILL", child ? null : await snapshot());
     // CLI 捕获 TERM 后可能正在清理，进程标题也可能先消失。即使无法再次
@@ -765,14 +770,34 @@ async function cmdRun(options, positionals) {
     try { taskHome = createTaskHome(config, model, effort); }
     catch { return blocked("EFFORT_CONFIG_FAILED", "无法创建本次任务的独立思考配置", "请检查 Kimi 配置及目录权限，或用 --effort default 沿用原设置。"); }
   }
-  let child;
+  // 原生环境变量仅影响子进程；普通任务也不能继承父进程的意外档位。
+  const childEnv = workspaceEnv();
+  delete childEnv.KIMI_MODEL_THINKING_EFFORT;
+  childEnv.KIMI_CODE_SWARM='0';
+  childEnv.KIMI_CODE_EXPERIMENTAL_TOWER='0';
+  if (plan.mode === "env") childEnv.KIMI_MODEL_THINKING_EFFORT = effort;
+  if (taskHome) childEnv.KIMI_CODE_HOME = taskHome.dir;
+  const args = [];
+  if (plan.mode === "flag") args.push(plan.flag, effort);
+  if (resumedSession && sessionId) args.push("-S", sessionId);
+  args.push("-m", model.alias, ...permissionArgs, "-p", prompt, "--output-format", "stream-json");
+  let child, command;
   const cleanup = () => {
-    if (!taskHome || (child?.pid && child.exitCode === null && child.signalCode === null)) return;
+    if (child?.pid && child.exitCode === null && child.signalCode === null) return;
+    if (command && !command.cleanup()) warnings.push("任务临时目录未能移入废纸篓。");
+    command = null;
+    if (!taskHome) return;
     const retired = taskHome;
     taskHome = null;
     if (!retired.cleanup()) warnings.push("临时配置目录未能移入废纸篓，将在下次操作时重试。");
   };
-  if (taskHome) process.once("exit", cleanup);
+  process.once("exit", cleanup);
+  try {
+    if (advanced) fenceProgram();
+    else command = fencedCommand(kimiBin(), args, childEnv, workspace);
+  } catch (error) {
+    return blocked('WRITE_FENCE', error.message, '无法限制写入范围，未启动任务。');
+  }
 
   // 7) 登记任务；在锁内再核对一次，避免两个派活同时通过第 5 步
   const logWarning = pruneLogFiles();
@@ -890,17 +915,6 @@ async function cmdRun(options, positionals) {
     );
   }
 
-  // 原生环境变量仅影响子进程；普通任务也不能继承父进程的意外档位。
-  const childEnv = workspaceEnv();
-  delete childEnv.KIMI_MODEL_THINKING_EFFORT;
-  childEnv.KIMI_CODE_SWARM='0';
-  childEnv.KIMI_CODE_EXPERIMENTAL_TOWER='0';
-  if (plan.mode === "env") childEnv.KIMI_MODEL_THINKING_EFFORT = effort;
-  if (taskHome) childEnv.KIMI_CODE_HOME = taskHome.dir;
-  const args = [];
-  if (plan.mode === "flag") args.push(plan.flag, effort);
-  if (resumedSession && sessionId) args.push("-S", sessionId);
-  args.push("-m", model.alias, ...permissionArgs, "-p", prompt, "--output-format", "stream-json");
   fs.mkdirSync(paths().logsDir, { recursive: true });
   const outFd = fs.openSync(logFile, "a", 0o600);
   const errFd = fs.openSync(stderrFile, "a", 0o600);
@@ -932,7 +946,7 @@ async function cmdRun(options, positionals) {
         syncActiveRun(current);
         return;
       }
-      child = advanced ? spawn(process.execPath,[teamRunner,runId],{cwd:workspace,detached:true,stdio:['pipe',outFd,errFd],env:childEnv}) : spawn(kimiBin(), args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: childEnv });
+      child = advanced ? spawn(process.execPath,[teamRunner,runId],{cwd:workspace,detached:true,stdio:['pipe',outFd,errFd],env:childEnv}) : spawn(command.bin, command.args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: command.env });
       if (taskHome && child.pid) {
         try { taskHome.mark(child.pid); }
         catch { warnings.push("无法更新独立配置的进程记录，任务结束时将尝试清理。"); }
@@ -1079,7 +1093,7 @@ async function cmdRun(options, positionals) {
         const limit = runDeadline(run);
         if (Date.now() < limit.at) return false;
         // 手动停止先到时给它完整的退出窗口。即使 stop 本身崩溃，也不能永久关闭时限保护。
-        if (saved.stopSignaledAt && Date.now() - saved.stopSignaledAt < STOP_GRACE_MS + STOP_SETTLE_MS) return false;
+        if (saved.stopSignaledAt && Date.now() - saved.stopSignaledAt < stopGrace(run) + STOP_SETTLE_MS) return false;
         if (!send()) return false;
         saved.timeoutReason = run.timeoutReason = limit.reason;
         saved.timeoutSignaledAt = run.timeoutSignaledAt = Date.now();
@@ -1163,7 +1177,7 @@ async function cmdRun(options, positionals) {
   if (run.spawnError) run.status = "failed";
   else if (run.timeoutReason) run.status = "timeout";
   else if (interrupted) run.status = "stopped";
-  else if (outcome.code === 0 && !run.apiError) run.status = "done";
+  else if (outcome.code === 0 && !run.apiError && !run.intercepted) run.status = "done";
   else run.status = "failed";
   run.step = { done: "已完成", failed: "失败", stopped: "已中断", timeout: "超时中断" }[run.status];
   if (run.status === "timeout") run.step = run.timeoutReason === "idle" ? "长时间未收到新进展" : "达到总时限";
@@ -1171,10 +1185,13 @@ async function cmdRun(options, positionals) {
     const report = snapshot(runId, run);
     if (tower) attachTowerDelivery(run, report);
     if (report?.error) run.warnings.push(report.error);
+    if (run.team?.usageIncomplete) run.warnings.push('服务商回执不全，本轮实际用量未知。');
   }
   appendTaskReport(run);
-  if (run.intercepted) {
-    run.warnings.push(`有 ${run.interceptions.length} 次工具调用被权限策略拦截（当前生效 ${run.effectivePermissionMode}）：${run.interceptions[0].message}`);
+  if (run.team?.issues || run.intercepted) {
+    if (run.status === 'done' || (run.status === 'failed' && run.intercepted)) run.step = '待复核';
+    const message = run.team?.issues?.message || `有 ${run.interceptions.length} 次工具调用被权限策略拦截（当前生效 ${run.effectivePermissionMode}）：${run.interceptions[0]?.message || '请核对'}`;
+    if (!run.warnings.includes(message)) run.warnings.push(message);
   }
   try {
     updateStatus((current) => {
@@ -1204,6 +1221,8 @@ async function cmdRun(options, positionals) {
   }
 
   const hint =
+    run.apiError?.code === 'KAP_BUDGET' ? '已触发预算保护，请核对用量。不要自动重试或提高预算。' :
+    run.team?.issues || run.intercepted ? '请核对未完成的工具操作，不要自行重复已拒绝的操作。' :
     run.status === "done" && run.background && (run.background.failed || run.background.running)
       ? "请核对后台命令状态及验收结果。"
       : run.status === "failed"

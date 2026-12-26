@@ -332,3 +332,67 @@ test('续跑跳过派活前的大段旧日志，日志轮转后仍计入新一�
   assert.equal(usage.data().total, 14);
   assert.equal(usage.data().rows[0].requests, 2);
 });
+
+test('同一次拒绝的审批、事件、历史及 wire 只记一次，成功读到拒绝字样不误报', async () => {
+  const { ToolIssues } = await import('../skills/kimi/scripts/collaboration.mjs');
+  const issues = new ToolIssues(20);
+  const failed = { type: 'tool_call', item_id: 'denied', name: 'Write', status: 'ended',
+    outcome: 'failed', error: 'Tool "Write" was not run because the user rejected the approval request. private content' };
+  issues.item('main', { ...failed, item_id: 'older', created_at: new Date(10).toISOString() });
+  issues.item('main', { ...failed, outcome: 'completed', error: undefined, output: failed.error });
+  assert.equal(issues.summary(), undefined);
+  issues.rejected({ agent_id: 'main', tool_call_id: 'denied', request: { tool_name: 'Write' } });
+  issues.item('main', failed);
+  issues.item('main', failed);
+  issues.wire('main', { type: 'tool.call', toolCallId: 'denied', name: 'Write' });
+  issues.wire('main', { type: 'tool.result', toolCallId: 'denied', result: { isError: true, output: failed.error } });
+  issues.item('agent-2', { ...failed, name: 'Read', error: 'matches a sensitive-file pattern: hidden' });
+  issues.item('agent-3', { ...failed, name: 'Bash', error: 'exit 1 with private content' });
+  assert.equal(issues.summary().total, 3);
+  assert.equal(issues.summary().denied, 2);
+  assert.match(issues.summary().message, /拒绝/);
+  assert.match(issues.summary().message, /拦截/);
+  assert.doesNotMatch(JSON.stringify(issues.summary()), /hidden|private content/);
+  const { buildHandoff } = await import('../sidecars/kimi-console/handoff.mjs');
+  const handoff = buildHandoff(null, null, process.cwd(), null,
+    { status: 'failed', team: { issues: issues.summary() }, detailsCleanedAt: 30 });
+  assert.match(handoff.text, /拒绝.*拦截/);
+});
+
+test('协作日志收尾能补采子 Agent 的策略拦截，不混入前一轮操作', async t => {
+  const { ToolIssues } = await import('../skills/kimi/scripts/collaboration.mjs');
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'kimi-permission-proof-'));
+  t.after(() => { try { execFileSync('trash', [dir]); } catch {} });
+  const agent = path.join(dir, 'agents', 'agent-7');
+  fs.mkdirSync(agent, { recursive: true });
+  const usage = new Usage(100);
+  const issues = new ToolIssues(100);
+  const wire = (time, event) => JSON.stringify({ time, type: 'context.append_loop_event', event });
+  const denied = { type: 'tool.result', toolCallId: 'now', result: { isError: true, output: 'was denied by permission policy' } };
+  fs.writeFileSync(path.join(agent, 'wire.jsonl'), [
+    wire(80, { ...denied, toolCallId: 'old' }), wire(100, { type: 'tool.call', toolCallId: 'now', name: 'Read' }),
+    wire(120, denied), wire(150, { ...denied, toolCallId: 'ok', result: { ...denied.result, isError: false } }), '',
+  ].join('\n'));
+  usage.read(dir, issues);
+  usage.read(dir, issues);
+  assert.equal(issues.summary().total, 1);
+  assert.deepEqual(issues.summary().items[0], { agent: 'agent-7', tool: 'Read', reason: '权限拦截' });
+});
+
+test('收尾读取超过一个分块的日志和最后一条无换行回执，畸形尾行不计入', t => {
+  const dir = fixture(t), agent = path.join(dir, 'agents', 'main');
+  fs.mkdirSync(agent, { recursive: true });
+  const file = path.join(agent, 'wire.jsonl');
+  const line = JSON.stringify({ type: 'usage.record', usageScope: 'turn', time: 2,
+    model: 'm', usage: { inputOther: 2, output: 1 } });
+  fs.writeFileSync(file, line + '\n');
+  fs.truncateSync(file, 17 * 1024 * 1024);
+  fs.appendFileSync(file, '\n' + line);
+  const usage = new Usage(1);
+  usage.read(dir, null, true);
+  usage.read(dir, null, true);
+  assert.equal(usage.records.length, 2);
+  fs.appendFileSync(file, '\n' + line.slice(0, -2));
+  usage.read(dir, null, true);
+  assert.equal(usage.data().total, 6);
+});

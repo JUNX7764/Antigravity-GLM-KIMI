@@ -66,7 +66,11 @@ skills/kimi/scripts/
   run-kimi.mjs                   派活脚本：run / status / stop / bind / show-session
   run-patches.mjs                工作区文件快照与改动摘要
   task-events.mjs                任务事件、后台命令状态与活动摘要
-  collaboration.mjs              模式、模型池、预算及用量
+  collaboration.mjs              模式、模型池、工具结果与 CLI 用量
+  meter-profile.mjs              校验原始模型线路与临时配置
+  metering.mjs                   预留并发额度、解析回执并核对归属
+  request-meter.mjs              限定本次模型的回环转发及中断收尾
+  write-fence.mjs                CLI 及子进程写入范围与临时运行目录
   collaboration-runner.mjs       后台协作进程、审批和验收
   kap-client.mjs                 本机 KAP 通信与重连
   tower-workspace.mjs            源码预检、隔离副本与补丁应用
@@ -373,6 +377,8 @@ flowchart TD
 | `kimi-stop.test.mjs` | 停止失败与重试、超时保护、异步查询、慢退出 |
 | `kimi-console.test.mjs` | 侧车 API、跨目录绑定、分页缓存、Diff、浏览器交互 |
 | `kimi-team.test.mjs` | 协作模式、用量、重连、Tower 预检与回执核对 |
+| `kimi-meter.test.mjs` | 限额、并发、流式与非流式回执、取消、缺失和线路校验 |
+| `kimi-fence.test.mjs` | 实际文件操作、子进程、符号链接及原项目写入保护 |
 | `kimi-install.test.mjs` | 本机路径渲染、安装副本和文件一致性校验 |
 | `kimi-update.test.mjs` | 版本比较、白名单、校验、回滚、升级和派活互斥 |
 

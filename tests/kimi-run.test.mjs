@@ -12,6 +12,8 @@ const SUPPORTED = 'kimi-code/k3';
 const UNSUPPORTED = 'MiniMax/MiniMax-M4';
 
 let temp, home, state, workspace, configPath, env;
+// Fake CLI diagnostics live in its allowed log directory, never beside the workspace.
+const fixtureLog = (name, dir = home) => path.join(dir, 'logs', name);
 
 const CONFIG = `# 回归夹具：注释与其它字段必须原样保留
 default_model = "${SUPPORTED}"
@@ -58,7 +60,7 @@ if (args[0] === 'doctor') { console.log('OK'); process.exit(0); }
 if (args.includes('__kimi_collaborator_probe__')) { process.stderr.write(process.env.FAKE_NO_FLAGS ? 'Cannot combine --prompt with --yolo.\n' : 'unknown model __kimi_collaborator_probe__\n'); process.exit(1); }
 // 派活时记录配置和子进程档位，证明每个任务独立且共享配置未改变
 if (process.env.FAKE_PROFILE_LOG) {
- const home = process.env.KIMI_CODE_HOME;
+ const home = require('node:path').dirname(fs.realpathSync(process.env.KIMI_CODE_HOME + '/config.toml'));
  const cfg = home + '/config.toml';
  fs.appendFileSync(process.env.FAKE_PROFILE_LOG, JSON.stringify({
    home, profile:fs.readFileSync(cfg,'utf8'), uidOnly:(fs.statSync(cfg).mode & 0o077) === 0 && (fs.statSync(home).mode & 0o077) === 0,
@@ -97,8 +99,7 @@ console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_
 
 after(() => {
   if (temp) {
-    try { fs.rmSync(temp, { recursive: true, force: true }); }
-    catch (error) { console.error(`temporary fixtures retained: ${temp} (${error.message})`); }
+    if (spawnSync('trash', [temp]).status !== 0) console.error('temporary fixtures retained', temp);
   }
 });
 
@@ -134,7 +135,7 @@ test('bind 保存思考档位到绑定与项目记忆，且不改动 config.toml
 });
 
 test('run 仅对子进程设置档位，且写回绑定', () => {
-  const log = path.join(temp, 'run-supported.log');
+  const log = fixtureLog('run-supported.log');
   const result = run(['run', workspace, '--conv-id', 'conv-run-test', '--model', SUPPORTED, '--permission', 'auto', '--effort', 'max', '--prompt', '回归测试'], { FAKE_RUN_LOG: log });
   assert.equal(result.status, 0, `${result.stderr}\n${JSON.stringify(result.data.run?.warnings)}`);
   assert.equal(result.data.run.status, 'done');
@@ -157,7 +158,7 @@ test('run 仅对子进程设置档位，且写回绑定', () => {
 
 test('不支持思考档位的模型：忽略 --effort 且不改 config.toml', () => {
   const before = fs.readFileSync(configPath, 'utf8');
-  const log = path.join(temp, 'run-unsupported.log');
+  const log = fixtureLog('run-unsupported.log');
   const result = run(['run', workspace, '--conv-id', 'conv-run-test', '--new-session', '--model', UNSUPPORTED, '--permission', 'auto', '--effort', 'high', '--prompt', '回归测试'], { FAKE_RUN_LOG: log });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.data.run.effort, null);
@@ -179,7 +180,7 @@ test('不支持思考档位的模型：忽略 --effort 且不改 config.toml', (
 });
 
 test('非法档位被忽略并给出提示，不会阻断派活', () => {
-  const log = path.join(temp, 'run-invalid.log');
+  const log = fixtureLog('run-invalid.log');
   const result = run(['run', workspace, '--model', SUPPORTED, '--permission', 'auto', '--effort', 'ultra', '--prompt', '回归测试'], { FAKE_RUN_LOG: log });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.data.run.effort, null);
@@ -190,7 +191,7 @@ test('非法档位被忽略并给出提示，不会阻断派活', () => {
 test('默认 auto；绑定或项目记忆中的 yolo 必须确认，单次允许不放宽后续权限', () => {
   const isolated = path.join(temp, 'permission-state');
   fs.mkdirSync(isolated);
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_NO_FLAGS: '1', FAKE_RUN_LOG: path.join(temp, 'permission.log') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_NO_FLAGS: '1', FAKE_RUN_LOG: fixtureLog('permission.log') };
   const command = ['run', workspace, '--model', SUPPORTED, '--prompt', '权限测试'];
   const status = run(['status', workspace], extra);
   assert.equal(status.data.workspaceDefault.permissionMode, 'auto');
@@ -235,7 +236,7 @@ test('默认 auto；绑定或项目记忆中的 yolo 必须确认，单次允许
 
 test('支持权限参数的 CLI 保留显式 yolo', () => {
   const isolated = path.join(temp, 'supported-permission-state'); fs.mkdirSync(isolated);
-  const log = path.join(temp, 'yolo-supported.log');
+  const log = fixtureLog('yolo-supported.log');
   const result = run(['run', workspace, '--model', SUPPORTED, '--permission', 'yolo', '--prompt', '权限测试'], { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_RUN_LOG: log });
   assert.equal(result.status, 0, JSON.stringify(result.data));
   assert.equal(result.data.run.effectivePermissionMode, 'yolo');
@@ -243,7 +244,7 @@ test('支持权限参数的 CLI 保留显式 yolo', () => {
 });
 
 test('任务期间重新绑定后，旧任务完成不会改回旧模型和会话', () => {
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: path.join(temp, 'rebind') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: fixtureLog('rebind') };
   const bind = ['bind', workspace, '--conv-id', 'switch', '--model'];
   assert.equal(run([...bind, SUPPORTED], extra).status, 0);
   const task = run(['run', workspace, '--conv-id', 'switch', '--prompt', '切换测试'], {
@@ -261,7 +262,7 @@ test('监督结束后按日志恢复新会话，下一次派活续聊且不覆�
   const dir = path.join(temp, 'recover-session');
   fs.mkdirSync(dir);
   const file = path.join(dir, 'antigravity-kimi-status.json');
-  const snapshot = path.join(dir, 'running.json');
+  const snapshot = fixtureLog(path.basename(dir) + '-running.json');
   const sessions = path.join(dir, 'sessions.json');
   fs.writeFileSync(sessions, JSON.stringify([{ id: 'session_fake', workDir: workspace }]));
   const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: sessions };
@@ -283,7 +284,7 @@ test('监督结束后按日志恢复新会话，下一次派活续聊且不覆�
   assert.equal(recovered.lastRun.status, 'done');
   assert.equal(recovered.lastRun.sessionId, 'session_fake');
   assert.equal(recovered.binding.sessionId, 'session_fake');
-  const log = path.join(dir, 'resume.log');
+  const log = fixtureLog(path.basename(dir) + '-resume.log');
   const next = run(['run', ...scope, '--prompt', '继续'], { ...extra, FAKE_RUN_LOG: log });
   assert.equal(next.status, 0, next.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(log, 'utf8')).argv.slice(0, 2), ['-S', 'session_fake']);
@@ -381,7 +382,7 @@ fs.openSync = function(file, ...args) {
   return open.call(this, file, ...args);
 };
 `);
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_RUN_LOG: path.join(isolated, 'launch.log'), NODE_OPTIONS: `--require=${hook}`, GATE_RUNNER: runner, GATE_STATE: path.join(isolated, 'antigravity-kimi-status.json') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_RUN_LOG: fixtureLog(path.basename(isolated) + '-launch.log'), NODE_OPTIONS: `--require=${hook}`, GATE_RUNNER: runner, GATE_STATE: path.join(isolated, 'antigravity-kimi-status.json') };
   const result = run(['run', workspace, '--model', SUPPORTED, '--effort', 'low', '--prompt', '测试启动时停止'], extra);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(fs.existsSync(extra.FAKE_RUN_LOG), false);
@@ -405,7 +406,7 @@ test('stop 必须指定明确范围，非法输入在任何状态写入前拒绝
 
 test('不受支持的版本或禁用思考时明确拦截，普通模型不继承外部档位', () => {
   const isolated = path.join(temp, 'isolation-old');
-  const log = path.join(temp, 'isolation-old.log');
+  const log = fixtureLog('isolation-old.log');
   const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_RUN_LOG: log };
   const old = run(['run', workspace, '--model', SUPPORTED, '--effort', 'low', '--prompt', '旧版'], { ...extra, FAKE_VERSION: '2.8.9' });
   assert.equal(old.data.blocked.code, 'EFFORT_ISOLATION_UNSUPPORTED');
@@ -426,7 +427,7 @@ test('不受支持的版本或禁用思考时明确拦截，普通模型不继�
 test('不同项目并行使用各自档位，真实配置保持原样', async () => {
   const isolated = path.join(temp, 'parallel');
   const other = path.join(isolated, 'other');
-  const log = path.join(isolated, 'launch.log');
+  const log = fixtureLog(path.basename(isolated) + '-launch.log');
   fs.mkdirSync(other, { recursive: true });
   const extra = { ...env, KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_RUN_LOG: log, FAKE_DELAY_MS: '500' };
   const start = (ws, effort) => new Promise((resolve, reject) => {
@@ -451,7 +452,7 @@ test('跨模型续聊确认仅匹配指定绑定，成功派活后一次失效�
   const sessionsFile = path.join(isolated, 'sessions.json');
   fs.mkdirSync(isolated);
   fs.writeFileSync(sessionsFile, JSON.stringify([{ id: 'session_resume', workDir: workspace, sessionDir }]));
-  const log = path.join(isolated, 'launch.log');
+  const log = fixtureLog(path.basename(isolated) + '-launch.log');
   const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: log };
   const bindArgs = ['bind', workspace, '--conv-id', 'approval', '--model', UNSUPPORTED, '--session', 'session_resume', '--force-resume'];
   const bound = run(bindArgs, extra);
@@ -485,7 +486,7 @@ test('一次性续聊授权并发争用时只能启动一次，改绑发生在�
   fs.writeFileSync(path.join(sessionDir, 'agents/main/wire.jsonl'), JSON.stringify({ type: 'turn.ended', replyModel: { model: 'k3', provider: 'kimi' } }) + '\n');
   const sessionsFile = path.join(isolated, 'sessions.json');
   fs.writeFileSync(sessionsFile, JSON.stringify([{ id: 'session_race', workDir: workspace, sessionDir }]));
-  const log = path.join(isolated, 'launch.log');
+  const log = fixtureLog(path.basename(isolated) + '-launch.log');
   const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: log, FAKE_DELAY_MS: '500' };
   const bindArgs = ['bind', workspace, '--conv-id', 'race', '--model', UNSUPPORTED, '--session', 'session_race', '--force-resume'];
   assert.equal(run(bindArgs, extra).status, 0);
@@ -516,7 +517,7 @@ test('有档位的续聊验证历史状态，off 拦截，default 使用会话�
   const wire = path.join(sessionDir, 'agents/main/wire.jsonl');
   const sessionsFile = path.join(isolated, 'sessions.json');
   fs.writeFileSync(sessionsFile, JSON.stringify([{ id: 'session_effort', workDir: workspace, sessionDir }]));
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: path.join(isolated, 'launch.log') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: fixtureLog(path.basename(isolated) + '-launch.log') };
   const args = ['run', workspace, '--model', SUPPORTED, '--session', 'session_effort', '--effort', 'low', '--prompt', '续聊'];
   fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED, thinkingEffort: 'high' }) + '\n');
   const ok = run(args, extra);
@@ -550,7 +551,7 @@ test('旧记忆在关闭思考后自动回退，显式设置被拦截，default 
   fs.mkdirSync(customHome, { recursive: true });
   const customConfig = path.join(customHome, 'config.toml');
   fs.writeFileSync(customConfig, CONFIG);
-  const extra = { KIMI_CODE_HOME: customHome, KIMI_COLLABORATOR_STATE_HOME: path.join(isolated, 'state'), FAKE_RUN_LOG: path.join(isolated, 'launch.log') };
+  const extra = { KIMI_CODE_HOME: customHome, KIMI_COLLABORATOR_STATE_HOME: path.join(isolated, 'state'), FAKE_RUN_LOG: fixtureLog('launch.log', customHome) };
   assert.equal(run(['bind', workspace, '--conv-id', 'legacy-effort', '--model', SUPPORTED, '--effort', 'low'], extra).status, 0);
   fs.writeFileSync(customConfig, CONFIG.replace('enabled = true', 'enabled = false'));
   const blockedBind = run(['bind', workspace, '--conv-id', 'legacy-effort', '--model', SUPPORTED, '--effort', 'low'], extra);
@@ -575,7 +576,7 @@ test('新开会话启动会使旧续聊确认失效，不影响之后新绑定',
   fs.writeFileSync(path.join(sessionDir, 'agents/main/wire.jsonl'), JSON.stringify({ type: 'turn.ended', replyModel: { model: 'k3', provider: 'kimi' } }) + '\n');
   const sessionsFile = path.join(isolated, 'sessions.json');
   fs.writeFileSync(sessionsFile, JSON.stringify([{ id: 'session_new_target', workDir: workspace, sessionDir }]));
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: path.join(isolated, 'launch.log') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: isolated, FAKE_SESSIONS: sessionsFile, FAKE_RUN_LOG: fixtureLog(path.basename(isolated) + '-launch.log') };
   const bindArgs = ['bind', workspace, '--conv-id', 'new-target', '--model', UNSUPPORTED, '--session', 'session_new_target', '--force-resume'];
   assert.equal(run(bindArgs, extra).status, 0);
   const fresh = run(['run', workspace, '--conv-id', 'new-target', '--new-session', '--prompt', '新会话'], extra);
@@ -594,7 +595,7 @@ function openAIContext(id) {
   fs.mkdirSync(data, { recursive: true });
   const source = CONFIG.replace('type = "kimi"', 'type = "openai"');
   const cfg = path.join(data, 'config.toml'),
-    log = path.join(dir, 'profiles');
+    log = fixtureLog('profiles', data);
   fs.writeFileSync(cfg, source);
   const extra = { KIMI_CODE_HOME: data, KIMI_COLLABORATOR_STATE_HOME: path.join(dir, 'state'), FAKE_PROFILE_LOG: log };
   return {
@@ -804,7 +805,12 @@ test('日志轮换按普通任务日志计数，忽略其他文件、同名目�
     KIMI_COLLABORATOR_STATE_HOME: dir, RECORD_TRASH: calls, PATH: `${bin}:${process.env.PATH}`,
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').map(f => path.basename(f)), ['run-test-0.stderr.log']);
+  const retired = fs.readFileSync(calls, 'utf8').trim().split('\n');
+  assert.deepEqual(retired.filter(f => path.dirname(f) === logs), [path.join(logs, 'run-test-0.stderr.log')]);
+  for (const f of retired.filter(f => path.dirname(f) !== logs)) {
+    assert.equal(path.dirname(f), path.join(dir, '.tmp'));
+    assert.match(path.basename(f), /^kimi-run-[\w-]+$/);
+  }
 });
 
 test('trash 不可用时保留超龄任务日志并提示，不影响本次任务', () => {
@@ -847,14 +853,22 @@ test('run Git 摘要包含任务内已提交和未提交的文件，只统计当
   const initialHead = git('rev-parse', 'HEAD');
   // An already-dirty file outside this workspace should not appear in the task.
   fs.appendFileSync(path.join(repo, 'outside.txt'), 'unrelated');
-  const result = run(['run', project, '--conv-id', 'conv-git-committed', '--model', UNSUPPORTED, '--permission', 'auto', '--prompt', '检查 Git 摘要'], {
+  const nested = run(['run', project, '--conv-id', 'conv-git-nested', '--model', UNSUPPORTED, '--permission', 'yolo', '--prompt', '子目录写入边界'], {
+    FAKE_GIT_COMMIT: '1',
+  });
+  assert.equal(nested.status, 1);
+  assert.equal(git('rev-parse', 'HEAD'), initialHead);
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+  assert.deepEqual(nested.data.run.git.changedFiles, ['committed.txt']);
+  assert.doesNotMatch(nested.data.run.git.status, /outside\.txt/);
+  const result = run(['run', repo, '--conv-id', 'conv-git-committed', '--model', UNSUPPORTED, '--permission', 'auto', '--prompt', '检查 Git 摘要'], {
     FAKE_GIT_COMMIT: '1', FAKE_GIT_DIRTY: '1',
   });
   assert.equal(result.status, 0, JSON.stringify(result.data));
   assert.notEqual(git('rev-parse', 'HEAD'), initialHead);
   assert.deepEqual(result.data.run.git.changedFiles.sort(), ['committed.txt', 'dirty.txt']);
   assert.match(result.data.run.git.status, /dirty\.txt/);
-  assert.doesNotMatch(result.data.run.git.status, /committed\.txt|outside\.txt/);
+  assert.doesNotMatch(result.data.run.git.status, /(?:^|\s)committed\.txt/);
 });
 
 test('超时后仅原绑定可安全续跑，不重复派活、不切换到同名的新端点', () => {
@@ -866,7 +880,7 @@ test('超时后仅原绑定可安全续跑，不重复派活、不切换到同�
   const cfg = path.join(kh, 'config.toml');
   fs.writeFileSync(cfg, CONFIG);
   const extra = { KIMI_CODE_HOME: kh, KIMI_COLLABORATOR_STATE_HOME: dir,
-    FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: path.join(dir, 'calls') };
+    FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: fixtureLog('calls', kh) };
   fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_resume_safe', workDir: wd }]));
   fs.writeFileSync(path.join(agent, 'wire.jsonl'), JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED }));
   const scope = [wd, '--conv-id', 'safe-resume'];
@@ -948,7 +962,7 @@ test('未生成会话时也锁定项目和模型线路，不能用并发、新�
   fs.mkdirSync(second, { recursive: true });
   const config = path.join(dir, 'config.toml');
   fs.writeFileSync(config, CONFIG);
-  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: fixtureLog('called', dir) };
   const scope = ['--conv-id', 'new-target-lock'];
   const bindArgs = ['bind', workspace, ...scope, '--model', SUPPORTED];
   const bind = run([...bindArgs, '--binding-revision', 'none'], extra).data.binding;
@@ -977,7 +991,7 @@ test('普通任务登记后重查绑定、模型配置与 CLI，变动时不派�
   const hook = path.join(dir, 'gate.cjs');
   const bin = path.join(dir, 'fake-kimi');
   fs.copyFileSync(env.KIMI_BIN, bin);
-  const extra = { KIMI_BIN: bin, KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  const extra = { KIMI_BIN: bin, KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: fixtureLog('called', dir) };
   fs.writeFileSync(hook, `const fs = require('node:fs'), cp = require('node:child_process');
 const open = fs.openSync;
 let entered = false;
@@ -1042,7 +1056,7 @@ test('续聊核验完成后历史被另一客户端更新，拦截启动并保�
   fs.mkdirSync(path.dirname(wire), { recursive: true });
   fs.writeFileSync(path.join(dir, 'config.toml'), CONFIG);
   fs.writeFileSync(wire, JSON.stringify({ type: 'profile.bind', modelAlias: SUPPORTED }) + '\n');
-  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: path.join(dir, 'called') };
+  const extra = { KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_SESSIONS: path.join(dir, 'sessions.json'), FAKE_RUN_LOG: fixtureLog('called', dir) };
   fs.writeFileSync(extra.FAKE_SESSIONS, JSON.stringify([{ id: 'session_wire', sessionDir, workDir: workspace }]));
   const scope = ['--conv-id', 'wire'];
   const binding = run(['bind', workspace, ...scope, '--model', SUPPORTED, '--session', 'session_wire'], extra).data.binding;
@@ -1064,7 +1078,7 @@ fs.openSync = function(file, ...args) {
 test('升级安装与派活共用状态锁，下载、升级退出或失败后不误拦', () => {
   const dir = path.join(temp, 'upgrade-exclusion');
   fs.mkdirSync(dir);
-  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: path.join(dir, 'called') };
+  const extra = { KIMI_COLLABORATOR_STATE_HOME: dir, FAKE_RUN_LOG: fixtureLog('upgrade-called') };
   const command = ['run', workspace, '--model', SUPPORTED, '--prompt', '验证安装互斥', '--allow-concurrent'];
   const write = (stage, status = 'running', pid = process.pid) =>
     fs.writeFileSync(path.join(dir, 'antigravity-kimi-update-status.json'), JSON.stringify({ pid, status, stage }));
@@ -1113,7 +1127,7 @@ test('status 能补采监督退出后落盘的 CLI 错误，但不会把普通�
   const dir = path.join(temp, 'recover-stderr');
   fs.mkdirSync(dir);
   const file = path.join(dir, 'antigravity-kimi-status.json');
-  const snapshot = path.join(dir, 'running.json');
+  const snapshot = fixtureLog(path.basename(dir) + '-running.json');
   const extra = { KIMI_COLLABORATOR_STATE_HOME: dir };
   const scope = [workspace, '--conv-id', 'late-error'];
   assert.equal(run(['bind', ...scope, '--model', SUPPORTED], extra).status, 0);

@@ -415,7 +415,7 @@ export function parseKimiConfig(opts = {}) {
   const configPath = opts.configPath || paths().config;
   let source;
   try {
-    source = fs.readFileSync(configPath, "utf8");
+    source = opts.source ?? fs.readFileSync(configPath, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") error.message = `找不到 Kimi 配置文件：${configPath}`;
     if (["EACCES", "EPERM"].includes(error.code)) error.message = `无权读取 Kimi 配置（${error.code}），请检查文件权限或宿主沙箱授权。`;

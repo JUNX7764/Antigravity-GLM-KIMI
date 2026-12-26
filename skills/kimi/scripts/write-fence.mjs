@@ -1,0 +1,126 @@
+// Restrict filesystem writes in the CLI and its descendants. The supervisor,
+// Git preflight and user-confirmed apply are deliberately outside this process.
+import fs from 'node:fs';
+import path from 'node:path';
+import { paths, sameDir, moveToTrash } from './runtime.mjs';
+
+// Files visible to Kimi through a private profile. Policies below only permit
+// writes to the work area, session data and the task's disposable runtime.
+const userFiles = ['config.toml', 'sessions', 'locks', 'skills', 'agents', 'plugins', 'credentials',
+  'mcp.json', 'hooks', 'device_id', 'region', 'AGENTS.md', 'rules'];
+
+function subdirectory(root, name) {
+  const target = path.join(root, name);
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(target).isDirectory() || fs.realpathSync(target) !== target)
+    throw Error('Kimi 运行目录不应指向其他位置，已停止派活。');
+  return target;
+}
+
+function macPolicy(dirs, denied) {
+  const args = [];
+  const match = (kind, file) => {
+    const id = 'P' + args.length;
+    args.push('-D', id + '=' + file);
+    return '(' + kind + ' (param "' + id + '"))';
+  };
+  const allow = dirs.map(d => match('subpath', d));
+  const deny = denied.map(d => match('subpath', d));
+  // Supply every path as data. Spaces, quotes and parentheses are valid filenames.
+  args.push('-p', '(version 1)(allow default)(deny file-write*)' +
+    '(allow file-write* (literal "/dev/null") (literal "/dev/tty") ' + allow.join(' ') + ')' +
+    (deny.length ? '(deny file-write* ' + deny.join(' ') + ')' : ''));
+  return args;
+}
+
+function linuxPolicy(dirs, denied) {
+  const args = ['--ro-bind', '/', '/', '--dev', '/dev'];
+  for (const name of dirs) args.push('--bind', name, name);
+  for (const name of denied) args.push('--ro-bind', name, name);
+  return [...args, '--'];
+}
+
+export function fenceProgram() {
+  const program = { darwin: '/usr/bin/sandbox-exec', linux: '/usr/bin/bwrap' }[process.platform];
+  try {
+    if (program) {
+      fs.accessSync(program, fs.constants.X_OK);
+      return program;
+    }
+  } catch {}
+  throw Error('当前系统缺少工作区写入隔离。macOS 需要 sandbox-exec，Linux 需要 bubblewrap，未启动 Kimi。');
+}
+
+export function fencedCommand(bin, args, env, workspace, original, profile) {
+  const program = fenceProgram();
+  const dir = fs.realpathSync(workspace);
+  if (dir === path.parse(dir).root || !fs.statSync(dir).isDirectory())
+    throw Error('请指定具体项目目录，不能在文件系统根目录运行。');
+  const { home, stateHome } = paths();
+  fs.mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+  const root = fs.realpathSync(home);
+  const state = fs.realpathSync(stateHome);
+  const source = fs.realpathSync(env.KIMI_CODE_HOME || root);
+  const writable = [dir, ...['sessions', 'locks', 'logs'].map(name => subdirectory(root, name))];
+  const denied = original ? [original.workspace, original.base.common].map(p => fs.realpathSync(p)) : [];
+  if (denied.some(protectedPath => sameDir(protectedPath, dir) || dir.startsWith(protectedPath + path.sep)))
+    throw Error('执行副本不能位于受保护的原项目内。');
+  const temp = fs.mkdtempSync(path.join(subdirectory(state, '.tmp'), 'kimi-run-'));
+  let configFd;
+  const cleanup = () => {
+    if (configFd !== undefined) {
+      // The descriptor always points at our own file, even after a rename.
+      try { fs.ftruncateSync(configFd, 0); }
+      catch { return false; }
+      finally { fs.closeSync(configFd); configFd = undefined; }
+    }
+    return moveToTrash(temp, 10000);
+  };
+  try {
+    writable.push(temp);
+    if (args[0] === 'web' && process.platform === 'darwin') {
+      // The CLI extracts 32 MB of static UI files on every cold start. Reuse
+      // only these assets, never the user's executable/native cache.
+      const cache = subdirectory(state, 'antigravity-kimi-web-cache');
+      const web = path.join(temp, 'Library/Caches/kimi-code');
+      fs.mkdirSync(web, { recursive: true, mode: 0o700 });
+      fs.symlinkSync(cache, path.join(web, 'web'));
+      writable.push(cache);
+    }
+    const runtime = subdirectory(temp, 'runtime');
+    for (const name of userFiles) {
+      if (profile && name === 'config.toml') continue;
+      const src = path.join(source, name);
+      if (fs.existsSync(src)) fs.symlinkSync(src, path.join(runtime, name));
+    }
+    if (profile) {
+      const config = path.join(runtime, 'config.toml');
+      configFd = fs.openSync(config, 'wx', 0o600);
+      fs.writeFileSync(configFd, profile.text);
+      denied.push(config);
+    }
+    const policy = process.platform === 'darwin' ? macPolicy(writable, denied) : linuxPolicy(writable, denied);
+    return {
+      bin: program, args: [...policy, bin, ...args],
+      env: { ...env, ...profile?.env, KIMI_CODE_HOME: runtime, TMPDIR: temp + path.sep, TEMP: temp, TMP: temp,
+        XDG_CACHE_HOME: temp, ...(args[0] === 'web' ? { HOME: temp } : {}) },
+      cleanup,
+    };
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
+}
+
+// bubblewrap keeps a supervising process between the launcher and the CLI.
+// Verify the executable and argument vector, not a substring of ps output.
+export function isKimiWrapper(pid, bin) {
+  if (process.platform !== 'linux') return false;
+  try {
+    if (fs.realpathSync('/proc/' + pid + '/exe') !== fs.realpathSync('/usr/bin/bwrap')) return false;
+    const args = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
+    const end = args.indexOf('--');
+    return end > 6 && args[1] === '--ro-bind' && args[2] === '/' && args[3] === '/' &&
+      fs.realpathSync(args[end + 1]) === fs.realpathSync(bin);
+  } catch { return false; }
+}

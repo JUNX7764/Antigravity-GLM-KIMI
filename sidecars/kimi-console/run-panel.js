@@ -102,15 +102,18 @@ function paintRun(data) {
     (!data.binding.sessionId && !data.binding.towerRunId && deliveryStatus(data.lastRun)) ||
     (data.binding.sessionId || '') === (data.lastRun.sessionId || '')) ? data.lastRun : null;
   const run = data.activeRun || matchingFinishedRun;
-  const review = run?.status === 'done' && (run.background?.failed || run.background?.running);
+  const review = (run?.status === 'failed' && run.intercepted) ||
+    (run?.status === 'done' && (run.intercepted || run.team?.issues?.total || run.background?.failed || run.background?.running));
   const waiting=run?.towerKey && run.status==='done' && !run.appliedAt && !run.cleanedAt;
   const statusText = active ? '运行中' : deliveryStatus(run) ||
-    (waiting ? (run.delivery?.blocked ? '仅供预览' : '等待验收') : review ? '待复核' : RUN_STATUS_TEXT[run?.status] || run?.status || '');
-  const tabStatus = run?.status === 'orphaned' ? '已结束' : statusText;
+    (review ? '待复核' : waiting ? (run.delivery?.blocked ? '仅供预览' : '等待验收') : RUN_STATUS_TEXT[run?.status] || run?.status || '');
+  const tabStatus = run?.status === 'orphaned' ? '已结束'
+    : run?.appliedAt ? '已应用' : run?.cleanedAt ? '已清理' : statusText;
   const badge = $('taskTabStatus');
-  if (badge.textContent !== tabStatus) {
+  if (badge.title !== statusText || badge.textContent !== tabStatus) {
     badge.textContent = tabStatus;
-    $('taskAnnouncement').textContent = tabStatus ? `Kimi 任务：${tabStatus}` : '';
+    badge.title = statusText;
+    $('taskAnnouncement').textContent = statusText ? `Kimi 任务：${statusText}` : '';
   }
   badge.hidden = !tabStatus;
   paintRunChanges(active ? null : matchingFinishedRun);
@@ -146,8 +149,10 @@ function paintRun(data) {
 
   const diagnostics = [run?.background?.failed && ('后台命令异常 ' + run.background.failed + ' 项，请复核结果'),
     run?.background?.running && ('尚有 ' + run.background.running + ' 项后台命令未收到结束记录'),
+    !active && run?.team?.usageIncomplete && '服务商回执不全，本轮实际用量未知。',
     run?.supervised === false && active && (run.team ? '等待已取消，协作任务仍在后台执行并检查时限。' : '等待已取消，任务仍在后台执行，原计时器已停止。'),
-    run?.apiError?.message, run?.cliErrorLine, run?.intercepted ? '有高危动作被权限档位拦截。' : ''].filter(Boolean);
+    run?.apiError?.message, run?.cliErrorLine, run?.team?.issues?.message ||
+      (run?.intercepted && '有操作被拒绝或权限策略拦截，请核对。')].filter((text, i, all) => text && all.indexOf(text) === i);
   $('runDiagnostics').hidden = diagnostics.length === 0;
   $('runDiagnosticsText').textContent = diagnostics.join('\n');
   $('runDiagnosticsText').style.whiteSpace = 'pre-wrap';

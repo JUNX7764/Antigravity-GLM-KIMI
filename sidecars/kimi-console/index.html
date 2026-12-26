@@ -93,7 +93,7 @@
       <span id="taskTabStatus" class="tab-count" hidden></span>
     </button>
     <button id="tab-diff" class="tab" type="button" role="tab" aria-controls="panel-diff" aria-selected="false" tabindex="-1">
-      <span>改动 Diff</span><span id="diffCount" class="tab-count" hidden>0</span>
+      <span>改动<span class="diff-suffix"> Diff</span></span><span id="diffCount" class="tab-count" hidden>0</span>
     </button>
   </div>
 
@@ -149,7 +149,7 @@
               </div>
               <label class="field-label" for="budgetBasis">预算统计范围</label>
               <select id="budgetBasis"><option value="net">不含缓存读取（默认）</option><option value="total">全部 Token，含缓存读取</option></select>
-              <p class="hint">每轮单独统计，0 不限。达到后请求停止，可能超额。缺少记录时无法限额。</p>
+              <p class="hint">每轮单独统计，0 不限。请求发出前先预留额度，暂不扣缓存。预算不足或无法核实时暂停派发。实际费用以服务商账单为准。</p>
               <label class="field-label" for="workerModel">子任务模型偏好</label>
               <select id="workerModel"><option value="">由 Kimi 按任务调度</option></select>
               <p id="poolHint" class="hint"></p>
@@ -353,6 +353,7 @@
   <div class="dialog-form">
     <div class="dialog-head"><h2 id="teamDialogTitle"></h2><button class="btn btn-quiet" id="teamClose" type="button">关闭</button></div>
     <div class="dialog-body stack" id="teamDialogBody"></div>
+    <p id="teamDialogError" class="hint hint-warning" role="alert" hidden></p>
     <div class="dialog-foot" id="teamDialogFoot"></div>
   </div>
 </dialog>

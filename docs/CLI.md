@@ -4,6 +4,8 @@
 
 v0.4.0 增加 `recommend` 及 `--execution normal|swarm|tower`。高级模式使用独立 KAP 服务，权限、档位和历史恢复以 [协作与验收指南](COLLABORATION.md) 为准。
 
+所有模式都对 CLI 及子进程启用[工作区写入限制](COLLABORATION.md#写入范围)。缺少可执行的隔离工具时返回 `WRITE_FENCE`。协作任务可用 `--budget <整数>` 和 `--budget-basis net|total`。触发预算保护时检查 `KAP_BUDGET`、`run.team.budgetUsed` 和 `run.team.usageIncomplete`，不要自动重试或增加预算。
+
 ## 普通模式的权限、思考档位与停止任务
 
 **权限档位默认是 `auto`**（全自动，不拦截高危动作）。另一个档位是 `yolo`（常规修改自动执行，高危动作拦截）。
@@ -53,7 +55,7 @@ node skills/kimi/scripts/run-kimi.mjs run "/绝对路径/工作区" --conv-id "c
   --resume-run "run-<任务ID>"
 ```
 
-续跑与 `--prompt`、`--model`、`--force-resume` 等覆盖选项互斥。原任务已被替换、会话或线路有变化、权限拦截时，不会重新派活。续跑会生成新的任务 ID。后台命令有异常时检查 `run.background` 和 `run.warnings`，CLI 正常返回仅代表主进程正常结束。
+续跑与 `--prompt`、`--model`、`--force-resume` 等覆盖选项互斥。原任务已被替换、会话或线路有变化、权限拦截时，不会重新派活。续跑会生成新的任务 ID。后台命令有异常时检查 `run.background` 和 `run.warnings`，CLI 正常返回仅代表主进程正常结束。工具被拒或写入被拦截时，插件仍会返回失败，`run.intercepted` 为真，检查 `run.interceptions` 和 `run.team.issues`。
 
 ## 独立调试与测试
 

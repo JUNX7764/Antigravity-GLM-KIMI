@@ -43,7 +43,7 @@ export function verifyDispatch(text, workspace, since, mode, state = readStatus(
     r.status !== 'done' ||
     !r.sessionId ||
     !Number.isSafeInteger(team?.finishedAt) || team.startedAt !== r.startedAt || team.finishedAt < r.startedAt ||
-    team.error ||
+    team.error || team.issues?.total || r.team?.issues?.total || r.intercepted ||
     team.execution !== mode ||
     team.sessionId !== r.sessionId ||
     team.runId !== r.runId ||

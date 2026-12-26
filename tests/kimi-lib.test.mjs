@@ -184,6 +184,10 @@ test('读源码 / 长输出里的拒绝关键词不再误报 intercepted', () =>
   lib.applyStreamEvent(readOnly, toolCall('c3', 'TodoList'));
   lib.applyStreamEvent(readOnly, { role: 'tool', tool_call_id: 'c3', content: 'Tool Read matches a sensitive-file pattern' });
   assert.equal(readOnly.intercepted, false);
+  lib.applyStreamEvent(readOnly, toolCall('quoted', 'Read'));
+  lib.applyStreamEvent(readOnly, { role: 'tool', tool_call_id: 'quoted',
+    content: '1\tTool "Read" failed to resolve execution: "/test/.env" matches a sensitive-file pattern (env / credential / SSH key). Access is blocked to protect secrets.' });
+  assert.equal(readOnly.intercepted, false);
 
   // 非只读工具的长输出（命令输出里含关键词）也不算
   const long = lib.createRunProgress();

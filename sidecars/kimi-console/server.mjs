@@ -10,6 +10,7 @@ import { detectEffortSupport, effortMode, reapTaskHomes } from '../../skills/kim
 import { control, historyFor, teamData, startTeam } from './team-api.mjs';
 import { renderConsole } from './page.mjs';
 import { poolModels } from '../../skills/kimi/scripts/collaboration.mjs';
+import { fenceProgram } from '../../skills/kimi/scripts/write-fence.mjs';
 import * as updateCheck from '../../skills/kimi/scripts/update-check.mjs';
 import * as updatePlugin from '../../skills/kimi/scripts/update-plugin.mjs';
 
@@ -209,15 +210,16 @@ function health() {
   return healthPending ??= checkHealth().finally(() => { healthPending = null; });
 }
 async function checkHealth() {
-  let c, configError = '';
+  let c, configError = '', fenceError = '';
   try { c = config(); } catch (e) { configError = e.message; }
+  try { fenceProgram(); } catch (e) { fenceError = e.message; }
   const [cli, local] = await Promise.all([
     execFileAsync(lib.kimiBin(), ['doctor', 'config'], { cwd: lib.cliMetadataDir(), timeout: 5000, killSignal: 'SIGKILL' })
       .then(() => true, () => false),
     fetch('http://127.0.0.1:8001/v1/models', { signal: AbortSignal.timeout(2000), redirect: 'error' })
       .then(response => { response.body?.cancel().catch(() => {}); return response.ok; }, () => false),
   ]);
-  healthCache = { checkedAt: Date.now(), cli, config: !!c && cli, configError, login: 'unknown', loginNote: 'CLI 未提供只读登录态检查；配置有效不代表登录成功。', local };
+  healthCache = { checkedAt: Date.now(), cli, config: !!c && cli, configError, fenceError, login: 'unknown', loginNote: 'CLI 未提供只读登录态检查；配置有效不代表登录成功。', local };
   return { ok: true, ...healthCache };
 }
 function extend(p) {

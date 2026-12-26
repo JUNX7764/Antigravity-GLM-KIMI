@@ -407,7 +407,9 @@ async function action(button, task) {
     checkMismatch();
   }
   button.disabled = true;
-  notice('处理中…');
+  const inTeamDialog = $('teamDialog').contains(button);
+  if (inTeamDialog) teamError();
+  else notice('处理中…');
   try {
     await task();
   } catch (e) {
@@ -416,7 +418,8 @@ async function action(button, task) {
       clearConfirmations();
       await refresh();
     }
-    notice(e.message, 'error');
+    if (inTeamDialog && $('teamDialog').open && button.isConnected) teamError(e.message);
+    else notice(e.message, 'error');
   } finally {
     if (submitting) state.submitting = false;
     button.disabled = false;

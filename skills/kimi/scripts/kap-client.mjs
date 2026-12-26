@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { kimiBin, sameDir, isValidSessionId } from './kimi-lib.mjs';
+import { fencedCommand } from './write-fence.mjs';
 import { gitEnv, branch } from './tower-workspace.mjs';
 
 export class Kap {
@@ -12,31 +13,16 @@ export class Kap {
     this.onEvent = onEvent;
     this.pending = new Map();
   }
-  async start() {
+  async start(profile) {
     const tower = this.run.execution === 'tower';
     const env = tower ? gitEnv() : { ...process.env };
     env.KIMI_CODE_SWARM = '0';
     env.KIMI_CODE_EXPERIMENTAL_TOWER = tower ? '1' : '0';
     env.KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY = String(this.run.concurrency);
     const args = ['web', '--json', '--host', '127.0.0.1', '--port', '0'];
-    let bin = kimiBin();
-    if (tower && process.platform === 'darwin') {
-      // Fence writes to the source checkout, including Git refs. This is not a
-      // general security sandbox. The Kimi CLI and all its children inherit it.
-      const policy =
-        '(version 1)(allow default)(deny file-write* (subpath (param "ORIGINAL")) (subpath (param "COMMON")))';
-      args.unshift(
-        '-D',
-        'ORIGINAL=' + this.run.workspace,
-        '-D',
-        'COMMON=' + this.run.base.common,
-        '-p',
-        policy,
-        bin,
-      );
-      bin = '/usr/bin/sandbox-exec';
-    }
-    const p = (this.child = spawn(bin, args, { env, cwd: this.cwd, stdio: ['ignore', 'pipe', 'ignore'] }));
+    const command = this.commandLine = fencedCommand(kimiBin(), args, env, this.cwd, tower ? this.run : null, profile);
+    const p = this.child = spawn(command.bin, command.args,
+      { env: command.env, cwd: this.cwd, stdio: ['ignore', 'pipe', 'ignore'] });
     this.closed = new Promise((resolve) => {
       p.once('close', resolve);
       p.once('error', resolve);
@@ -208,6 +194,13 @@ export class Kap {
     if (!response.submitted || response.prompt_id !== id) throw Error('任务提交未确认');
   }
   async close(cancel = false) {
+    try { await this.shutdown(cancel); }
+    finally {
+      this.commandLine?.cleanup();
+      this.commandLine = null;
+    }
+  }
+  async shutdown(cancel) {
     this.socket?.close();
     this.socket = null;
     const p = this.child;

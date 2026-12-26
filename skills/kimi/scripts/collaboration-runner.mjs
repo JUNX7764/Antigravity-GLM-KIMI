@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Kap } from './kap-client.mjs';
+import { RequestMeter } from './request-meter.mjs';
 import {
   findSessionDir,
   readStatus,
@@ -11,15 +12,16 @@ import {
   modelRoute,
   kimiBinSignature,
 } from './kimi-lib.mjs';
-import { storage, save, Usage, instructions, poolModels, finalItems } from './collaboration.mjs';
+import { storage, save, Usage, ToolIssues, instructions, poolModels, finalItems } from './collaboration.mjs';
 import { towerState, missionsOf, reviewsOf, prepareTower, settled, towerDiff } from './tower-workspace.mjs';
 
 process.umask(0o077);
 const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
-let stopping = false;
+let stopping = false, meter;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'])
   process.on(sig, () => {
     stopping = true;
+    meter?.stop();
   });
 const short = (s, n = 800) => String(s || '').slice(0, n);
 const at = (t) => Date.parse(t) || 0;
@@ -47,6 +49,7 @@ async function main() {
     workerModel: run.workerModel,
   };
   const usage = new Usage(run.startedAt);
+  const issues = new ToolIssues(run.startedAt);
   const tasks = new Map(),
     seen = new Set();
   let last = Date.now(),
@@ -67,7 +70,10 @@ async function main() {
   function publish(phase, force = false) {
     team.phase = phase;
     team.tasks = [...tasks.values()];
-    team.usage = usage.data(run.budgetBasis);
+    team.usage = meter ? meter.budget.data(usage.records) : usage.data(run.budgetBasis);
+    if (meter && run.budget && team.usage.incomplete && !meter.budget.fault)
+      meter.budget.fault = '部分请求缺少服务商回执，无法继续控制预算。';
+    team.issues = issues.summary();
     team.updatedAt = Date.now();
     // Limit disk churn for large swarms while still publishing control changes promptly.
     const changed = latestFrame > lastSave || !lastSave || last > lastSave;
@@ -83,6 +89,11 @@ async function main() {
       missions: team.missions.length,
       tokens: team.usage.total,
       budgetUsed: team.usage.budgetUsed,
+      usageIncomplete: team.usage.incomplete || team.usage.pending > 0,
+      missingReceipts: team.usage.missing,
+      pendingReceipts: team.usage.pending,
+      reserved: team.usage.reserved,
+      issues: team.issues,
       execution: run.execution,
     };
     const nextProgress = JSON.stringify(summary);
@@ -139,6 +150,7 @@ async function main() {
     if (f.type === 'turn.ended') team.lastOutcome = f.turn?.outcome;
   }
   function readItem(item) {
+    issues.item('main', item);
     if (seen.has(item.item_id)) return;
     seen.add(item.item_id);
     if (item.type === 'assistant_message' && item.text) {
@@ -169,8 +181,10 @@ async function main() {
   async function details(t) {
     const reply = await kap.session('/agents/' + t.agent + '/turns?page_size=3');
     const items = reply.turns
+      .filter(turn => at(turn.started_at) >= run.startedAt)
       .sort((a, b) => at(a.started_at) - at(b.started_at))
       .flatMap((turn) => turn.items || []);
+    for (const item of items) issues.item(t.agent, item);
     t.tools = items
       .filter((i) => i.type === 'tool_call')
       .map((i) => ({ name: i.name, outcome: i.outcome }))
@@ -205,6 +219,7 @@ async function main() {
               ? { kind: 'approval', decision: cmd.allow ? 'approved' : 'rejected' }
               : { kind: 'question', answers: cmd.answers };
           await kap.session('/interactions/' + encodeURIComponent(item.interaction_id), body);
+          if (item.kind === 'approval' && !cmd.allow) issues.rejected(item);
         } else throw Error('无效的控制指令');
         save(dir, 'ack-' + cmd.id, { ok: true });
         last = Date.now();
@@ -225,7 +240,10 @@ async function main() {
     if (stopping) return;
     kap = new Kap(run, cwd, onEvent);
     publish('正在连接 Kimi');
-    await kap.start();
+    meter = new RequestMeter(run);
+    const profile = await meter.start();
+    if (stopping) return;
+    await kap.start(profile);
     await kap.open();
     team.sessionId = kap.id;
     sessionDir = findSessionDir(kap.id);
@@ -251,6 +269,7 @@ async function main() {
     await kap.submit(run.runId, instructions(run, prompt, cwd));
     let sampled = 0;
     while (!stopping) {
+      if (meter.budget.fault) throw Error(meter.budget.fault);
       if (kap.fault) throw Error(kap.fault);
       if (kap.socket.readyState !== 1) {
         seenTasks = false;
@@ -279,13 +298,7 @@ async function main() {
       if (Date.now() - sampled > 1000 || finalizing) {
         sampled = Date.now();
         sessionDir ||= findSessionDir(kap.id);
-        usage.read(sessionDir);
-        if (run.budget && usage.data(run.budgetBasis).budgetUsed >= run.budget)
-          throw Error(
-            '已记录用量达到预算（' +
-              (run.budgetBasis === 'total' ? '含缓存读取' : '不含缓存读取') +
-              '），停止剩余工作。实际消耗可能超出预算。',
-          );
+        usage.read(sessionDir, issues);
         // Unsupported agent IDs cannot be queried and must not keep the final batch pending.
         const readable = t => typeof t.agent === 'string' && /^[\w-]+$/.test(t.agent);
         const ready = currentTasks.filter((t) => readable(t) && !t.loaded && t.status === 'ended');
@@ -356,15 +369,25 @@ async function main() {
   } catch (e) {
     if (!stopping) team.error = short(e.message || 'KAP 运行失败');
   } finally {
-    if (kap) await kap.close(!complete || stopping);
+    meter?.stop();
+    if (meter?.budget.pending) publish('正在核对服务商回执', true);
+    await Promise.all([meter?.close(), kap?.close(!complete || stopping)]);
     if (kap?.resetFailed && !stopping)
       team.error = [team.error, '无法确认 Swarm 已退出，请核对会话模式'].filter(Boolean).join('。');
-    if (sessionDir) usage.read(sessionDir);
+    if (sessionDir) usage.read(sessionDir, issues, true);
+    if (meter && !stopping) {
+      if (run.budget && meter.budget.data(usage.records).incomplete)
+        meter.budget.fault ||= '部分请求缺少服务商回执，无法继续控制预算。';
+      if (meter.budget.fault) team.error = meter.budget.fault;
+    }
+    const review = issues.summary();
+    if (!stopping && review?.denied && !team.error) team.error = review.message;
     for (const t of tasks.values()) if (t.status === 'running') t.status = 'unknown';
     team.finishedAt = Date.now();
     const success = complete && !team.error && !stopping;
-    publish(stopping ? '已中断' : team.error ? '需要核对' : tower ? '等待验收' : '已完成', true);
-    if (team.error) emit({ type: 'error', code: 'KAP_FAILED', message: team.error });
+    publish(stopping ? '已中断' : review ? '待复核' : team.error ? '需要核对' : tower ? '等待验收' : '已完成', true);
+    if (team.error) emit({ type: 'error', code: meter?.budget.fault ? 'KAP_BUDGET' :
+      review?.denied ? 'KAP_PERMISSION_DENIED' : 'KAP_FAILED', message: team.error });
     if (success) emit({ type: 'session.resume_hint', session_id: team.sessionId });
     process.exitCode = stopping ? 130 : success ? 0 : 1;
   }

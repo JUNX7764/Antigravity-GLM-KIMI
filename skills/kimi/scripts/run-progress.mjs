@@ -26,6 +26,7 @@ const DENIAL_PATTERNS = [
   /was not run because the user rejected the approval/i,
   /Nobody can answer questions in a non-interactive run/i,
   /matches a sensitive-file pattern/i,
+  /^(?:write|edit|create|rename|delete) failed: (?:permission denied|operation not permitted|read.only file system)\b/i,
 ];
 
 // 只读工具：它们的返回正文就是文件内容/搜索结果，里面碰巧出现拒绝关键词不算被拦截
@@ -67,6 +68,11 @@ export function isDeniedToolResult(event, resultText, toolName = "") {
   const text = str(resultText);
   if (!DENIAL_PATTERNS.some((pattern) => pattern.test(text))) return false;
   if (event?.is_error === true) return true;
+  // In -p output Kimi 2.11 omits is_error even for a protected Read.
+  // Match the whole CLI diagnostic, never a substring of the file body.
+  if (toolName && text.startsWith('Tool "' + toolName + '" failed to resolve execution: "') &&
+      /^Tool "(?:Read|ReadMediaFile)" failed to resolve execution: "[^\r\n]+" matches a sensitive-file pattern \([^\r\n]+\)\. Access is blocked to protect secrets\.$/.test(text))
+    return true;
   if (toolName && READ_ONLY_TOOLS.has(String(toolName).toLowerCase())) return false;
   return !looksLikeFileContent(text);
 }
@@ -140,6 +146,12 @@ export function applyStreamEvent(progress, event) {
   if (event.type === 'team.progress') {
     if (isValidSessionId(event.session_id)) progress.sessionId=event.session_id;
     progress.team=event.summary;
+    if (progress.team?.issues?.denied) {
+      progress.intercepted = true;
+      progress.interceptions = (progress.team.issues.items || [])
+        .filter(item => item.reason !== '执行失败')
+        .map(item => ({ toolName: item.tool, message: item.agent + ' · ' + item.reason }));
+    }
     setProgressStep(progress,event.summary?.phase || "多 Agent 协作");
   } else if (event.type === "system.version") {
     progress.cliVersion = event.version || progress.cliVersion;

@@ -92,9 +92,11 @@ function formatBanner(run) {
   const label = { failed: "执行失败", stopped: "已被中断", timeout: "超时中断" }[run.status] || "已结束";
   const exitCode = Number.isFinite(run.exitCode) ? `（退出码 ${run.exitCode}）` : "";
   const preview = run.status === "done" ? oneLine(run.finalMessage || "", 100) : run.status === "failed" ? oneLine(run.apiError?.message || run.cliErrorLine || "", 100) : "";
-  const notice = taskNotice(run.background);
+  const notice = [taskNotice(run.background), run.team?.usageIncomplete && '服务商回执不全，实际用量未知', run.team?.issues?.message ||
+    (run.intercepted && '有工具操作被拒绝或拦截，请核对')].filter(Boolean).join(' ');
   if (notice) parts.push(notice);
-  if (run.status === "done" && notice) return "> **Kimi 执行结束，待复核** · " + parts.join(" · ");
+  if ((run.status === "done" && notice) || (run.status === 'failed' && run.intercepted))
+    return "> **Kimi 执行结束，待复核** · " + parts.join(" · ");
   if (run.status === "done") return `> **Kimi 执行完成** · ${parts.join(" · ")}${preview ? ` · 回复：${preview}` : ""}`;
   return `> **Kimi ${label}**${exitCode} · ${parts.join(" · ")}${preview ? ` · ${preview}` : ""}`;
 }

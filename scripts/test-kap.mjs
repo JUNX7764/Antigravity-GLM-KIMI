@@ -38,12 +38,20 @@ git('add', 'sample.txt');
 git('commit', '-qm', 'init', '--allow-empty');
 let answer = () => ({ content: 'ok' }),
   requests = [];
+const receipts = [];
+const normalUsage = { prompt_tokens: 1280, completion_tokens: 64, total_tokens: 1344,
+  prompt_tokens_details: { cached_tokens: 640 } };
+const lateUsage = { prompt_tokens: 9700, completion_tokens: 48, total_tokens: 9748,
+  prompt_tokens_details: { cached_tokens: 640 } };
+let reportUsage = () => normalUsage;
 let server = http.createServer(async (req, res) => {
   if (req.url != '/v1/chat/completions') return res.writeHead(404).end();
+  assert.equal(req.headers.authorization, 'Bearer unused');
   let s = '';
   for await (let c of req) s += c;
   let p = JSON.parse(s);
   requests.push(p);
+  const usage = reportUsage(requests.length);
   let result = await answer(p);
   if (res.destroyed) return;
   res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
@@ -62,6 +70,10 @@ let server = http.createServer(async (req, res) => {
         }) +
         '\n\n',
     );
+  if (usage) {
+    receipts.push(usage);
+    res.write('data: ' + JSON.stringify({ id: 'chatcmpl-check', model: p.model, choices: [], usage }) + '\n\n');
+  }
   res.end('data: [DONE]\n\n');
 });
 server.listen(0, '127.0.0.1');
@@ -232,6 +244,11 @@ try {
   assert.equal(result.ok, true);
   let swarm = teamData(meta(result.run.runId)).team;
   assert.equal(swarm.tasks.length, 2);
+  assert.equal(swarm.usage.received, requests.length);
+  assert.equal(swarm.usage.total, 1344 * requests.length);
+  assert.equal(swarm.usage.budgetUsed, 704 * requests.length);
+  assert.equal(swarm.usage.incomplete, false);
+  assert.equal(swarm.usage.rows.filter(r => r.agent !== '未归属').length, 3);
   assert(swarm.tasks.every((t) => t.result === 'fixture'));
   assert.throws(() => teamData({ ...testScope, runId: result.run.runId, convId: 'other' }));
   let next = requests.length + 1;
@@ -247,6 +264,7 @@ try {
     unblock = resolve;
   });
   const before = requests.length;
+  reportUsage = n => [before + 3, before + 4].includes(n) ? lateUsage : normalUsage;
   answer = async (p) => {
     const idx = requests.length - before;
     if (idx === 1)
@@ -289,7 +307,8 @@ try {
       answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
     });
     assert.equal(ack.ok, true, ack.error);
-    const live = await until((t) => t.tasks.filter((x) => x.status === 'running').length === 2);
+    const live = await until((t) => requests.length >= before + 4 &&
+      t.tasks.filter((x) => x.status === 'running').length === 2);
     console.log(
       'live',
       live.team.tasks.map((x) => [x.id, x.kind, x.status]),
@@ -309,7 +328,13 @@ try {
   const partial = await running;
   assert.equal(partial.run.status, 'failed');
   assert.equal(partial.run.team.failed, 1);
-  console.log('PASS question flow and single child stop');
+  const partialUsage = teamData(meta(partial.run.runId)).team.usage;
+  assert.equal(partialUsage.incomplete, false);
+  assert.equal(partialUsage.received, requests.length - before);
+  assert.equal(partialUsage.total, receipts.slice(before).reduce((n, r) => n + r.total_tokens, 0));
+  assert.equal(partialUsage.rows.find(r => r.agent === '未归属')?.total, 9748);
+  assert.equal(partial.run.team.tokens, partialUsage.total);
+  console.log('PASS question flow, one cancelled child and its late 9748-token receipt counted once');
   const failedId = teamData(meta(partial.run.runId)).team.tasks.find((t) => t.outcome === 'killed').id;
   const beforeRetry = requests.length;
   answer = () =>
@@ -321,11 +346,110 @@ try {
   assert.equal(retried.run.team.agents, 1);
   assert.equal(retried.run.sessionId, partial.run.sessionId);
   console.log('PASS selective retry');
+  // A successful swarm must not hide the main agent's refused tool call.
+  const beforeApproval = requests.length;
+  fs.appendFileSync(home + '/config.toml', '\n[[permission.rules]]\ndecision = "ask"\npattern = "Write"\n');
+  answer = () => {
+    const i = requests.length - beforeApproval;
+    if (i <= 2) return tool('Write', { path: cwd + (i === 1 ? '/sample.txt' : '/refused.txt'), content: 'first\n' });
+    return i === 3 ? batch() : { content: 'fixture' };
+  };
+  const approval = run('run', '--new-session', '-p', 'approval test');
+  let last;
+  for (const allow of [true, false]) {
+    const q = await until(t => t.interactions.some(item => item.kind === 'approval' && item.interaction_id !== last));
+    const item = q.team.interactions[0];
+    last = item.interaction_id;
+    const ack = await control({ ...q.p, action: 'answer', interactionId: last, allow });
+    assert.equal(ack.ok, true, ack.error);
+  }
+  const refused = await approval;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.run.team.agents, 2);
+  assert.equal(refused.run.team.failed, 0);
+  assert.equal(refused.run.intercepted, true);
+  assert.equal(refused.run.team.issues.total, 1);
+  assert.match(refused.run.team.issues.message, /用户拒绝/);
+  assert.equal(fs.existsSync(cwd + '/refused.txt'), false);
+  assert.throws(() => verifyReceipt(refused.run));
+  fs.writeFileSync(home + '/config.toml', config);
+  console.log('PASS one approval, one refusal and two completed agents require review');
+  const beforeSensitive = requests.length;
+  fs.writeFileSync(base + '/.env', 'synthetic-only');
+  answer = () => {
+    const i = requests.length - beforeSensitive;
+    if (i === 1) return tool('Read', { path: base + '/.env' });
+    return i === 2 ? batch() : { content: 'fixture' };
+  };
+  const sensitive = await run('run', '--new-session', '-p', 'protected read');
+  assert.equal(sensitive.ok, false);
+  assert.equal(sensitive.run.team.agents, 2);
+  assert.equal(sensitive.run.team.issues.denied, 1);
+  assert.equal(sensitive.run.team.issues.items[0].tool, 'Read');
+  assert.equal(sensitive.run.intercepted, true);
+  assert.throws(() => verifyReceipt(sensitive.run));
+  console.log('PASS protected file refusal captured despite two completed children');
+  const outside = base + '/outside.txt';
+  fs.writeFileSync(outside, 'unchanged');
+  const beforeEscape = requests.length;
+  answer = () => {
+    const i = requests.length - beforeEscape;
+    if (i === 1) return tool('Write', { path: outside, content: 'escaped' });
+    return i === 2 ? batch() : { content: 'fixture' };
+  };
+  const escaped = await run('run', '--new-session', '--permission', 'yolo', '-p', 'boundary test');
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
+  assert.equal(escaped.ok, false);
+  assert.equal(escaped.run.team.agents, 2);
+  assert.equal(escaped.run.team.issues.denied, 1);
+  assert.equal(escaped.run.intercepted, true);
+  console.log('PASS yolo write outside the workspace denied and reported');
   const beforeBudget = requests.length;
   answer = () => (requests.length === beforeBudget + 1 ? batch() : { content: 'budget' });
-  const limited = await run('run', '--new-session', '--budget', '1', '-p', 'budget');
+  const limited = await run('run', '--new-session', '--budget', '1000', '--budget-basis', 'total', '-p', 'budget');
   assert.match(limited.run.apiError.message, /预算/);
-  console.log('PASS budget stop');
+  assert.equal(limited.run.apiError.code, 'KAP_BUDGET');
+  assert.equal(requests.length, beforeBudget);
+  assert.equal(limited.run.team.tokens, 0);
+  console.log('PASS 1000-token budget blocked before first upstream request');
+  const enough = await run('run', '--new-session', '--budget', '120000', '--budget-basis', 'total', '-p', 'budget');
+  assert.equal(enough.ok, true, enough.run?.apiError?.message);
+  assert.equal(enough.run.team.budgetUsed, (requests.length - beforeBudget) * 1344);
+  assert(requests.slice(beforeBudget).every(p => p.stream_options.include_usage && p.max_tokens > 0 && p.max_tokens < 120000));
+  console.log('PASS funded batch with output caps and cache-inclusive receipts');
+  const missingAt = requests.length;
+  reportUsage = () => null;
+  answer = batch;
+  const noReceipt = await run('run', '--new-session', '--budget', '120000', '-p', 'missing usage');
+  assert.equal(noReceipt.ok, false);
+  assert.equal(noReceipt.run.team.tokens, null);
+  assert.equal(noReceipt.run.team.missingReceipts, 1);
+  assert.equal(requests.length, missingAt + 1);
+  assert.match(noReceipt.run.apiError.message, /用量|回执/);
+  console.log('PASS missing receipt stopped follow-up calls without using estimates');
+  // Keep the provider busy across a real process-group stop. The CLI exits,
+  // but the metering process must read this last frame and return a receipt.
+  const gate = Promise.withResolvers();
+  reportUsage = () => lateUsage;
+  answer = async () => { await gate.promise; return { content: 'late' }; };
+  const all = run('run', '--new-session', '--budget', '120000', '-p', 'stop everyone');
+  let stopAll;
+  try {
+    const inFlight = await until(t => t.usage?.pending === 1);
+    stopAll = run('stop', '--run-id', inFlight.p.runId);
+    await until(t => t.phase === '正在核对服务商回执');
+  } finally {
+    gate.resolve();
+    await Promise.all([all, stopAll]);
+  }
+  const stoppedRun = (await all).run;
+  assert.equal(stoppedRun.status, 'stopped');
+  assert.equal(stoppedRun.team.tokens, 9748);
+  assert.equal(stoppedRun.team.usageIncomplete, false);
+  assert.equal(stoppedRun.team.pendingReceipts, 0);
+  assert.equal((await stopAll).ok, true);
+  console.log('PASS process-group stop preserves the late 9748-token receipt');
+  reportUsage = () => normalUsage;
   // A hard supervisor exit cannot set supervised=false. Keep the simulated
   // provider pending so only the detached runner's own deadline can stop it.
   let releaseProvider, reportRequest;
@@ -495,6 +619,27 @@ try {
   assert.equal(fs.existsSync(clone), false);
   assert.equal(fs.readFileSync(home + '/config.toml', 'utf8'), config);
   console.log('PASS Swarm / resume / Tower worker + reviewer + merge / guarded apply');
+  await run('bind', '--model', 'test/model', '--execution', 'normal', '--permission', 'auto');
+  const ordinaryAt = requests.length;
+  answer = () => requests.length === ordinaryAt + 1
+    ? tool('Write', { path: outside, content: 'escaped' }) : { content: 'fixture' };
+  const ordinary = await run('run', '--new-session', '-p', 'ordinary write boundary');
+  assert.equal(ordinary.ok, false);
+  assert.equal(ordinary.run.status, 'failed');
+  assert.equal(ordinary.run.step, '待复核');
+  assert.equal(ordinary.run.intercepted, true);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
+  assert.equal(fs.readFileSync(home + '/config.toml', 'utf8'), config);
+  console.log('PASS normal CLI write outside the workspace denied even with a final answer');
+  const readAt = requests.length;
+  answer = () => requests.length === readAt + 1
+    ? tool('Read', { path: base + '/.env' }) : { content: 'fixture' };
+  const protectedRead = await run('run', '--new-session', '-p', 'ordinary read boundary');
+  assert.equal(protectedRead.ok, false);
+  assert.equal(protectedRead.run.intercepted, true);
+  assert.equal(protectedRead.run.interceptions[0].toolName, 'Read');
+  assert(!JSON.stringify(protectedRead.run).includes('synthetic-only'));
+  console.log('PASS normal CLI sensitive-file diagnostic without an explicit is_error flag');
 } finally {
   server.closeAllConnections();
   server.close();

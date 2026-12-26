@@ -628,6 +628,7 @@
   /* ---------------------------------------------------------------- tabs */
   .tab {
     display: inline-flex;
+    white-space: nowrap;
     align-items: center;
     gap: var(--s-1);
     min-height: 32px;
@@ -1341,12 +1342,18 @@
     font-variant-numeric: tabular-nums;
   }
 
+  @container shell (max-width: 399px) {
+    .tablist { gap: 2px; padding-inline: var(--s-2); }
+    .tab { padding-inline: var(--s-1); gap: 3px; }
+  }
+
   @container shell (max-width: 349px) {
+    .diff-suffix { display: none; }
     .topbar-side {
       gap: var(--s-1);
     }
 
-    .topbar .btn-quiet, .tab {
+    .topbar .btn-quiet {
       padding-inline: var(--s-1);
     }
 
@@ -2148,6 +2155,11 @@
     border:1px solid var(--c-line); border-radius:var(--r-control); background:var(--c-field);
   }
   #teamDialog textarea { min-height:100px; resize:vertical; }
+  #teamDialogError {
+    flex: none; padding: 0 var(--s-3) var(--s-2); overflow-wrap: anywhere;
+    max-height: 25dvh; overflow-y: auto;
+  }
+  #teamDialog [aria-invalid=true] { outline: 2px solid var(--c-danger); outline-offset: 1px; }
   #teamBody, #teamDialogBody { overflow-wrap:anywhere; }
   .team-item { border-top:1px solid var(--c-line); padding:8px 0 0; min-width:0; }
   .team-item > summary { display:flex; gap:8px; cursor:pointer; align-items:baseline; font-size:12px; font-weight:500; }

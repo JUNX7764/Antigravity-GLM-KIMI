@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { modelRoute } from './kimi-lib.mjs';
+import { isDeniedToolResult } from './run-progress.mjs';
 export { teamStorage as storage, readTeamSnapshot as snapshot } from './kimi-lib.mjs';
 
 // Reconnects can fill gaps in earlier turns after the final answer was streamed.
@@ -88,6 +89,59 @@ export function save(dir, name, value) {
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
   fs.renameSync(tmp, path.join(dir, name));
 }
+// KAP replays ended items after reconnects. A rejection may also arrive via the
+// control receipt and the agent's wire. Keep one outcome per call, never its I/O.
+export class ToolIssues {
+  constructor(start) {
+    this.start = start;
+    this.calls = new Map();
+    this.failures = new Map();
+  }
+  record(agent, id, tool, reason) {
+    if (!id) return;
+    const key = JSON.stringify([agent, id]);
+    const old = this.failures.get(key);
+    if (old?.reason === '用户拒绝' || (old && reason === '执行失败')) return;
+    this.failures.set(key, { agent: /^[\w.-]{1,64}$/.test(agent) ? agent : 'agent',
+      tool: tool && /^[\w.-]{1,80}$/.test(tool) ? tool : old?.tool || '工具', reason });
+  }
+  rejected(item) {
+    this.record(item.agent_id || 'main', item.tool_call_id || item.interaction_id, item.request?.tool_name, '用户拒绝');
+  }
+  item(agent, item) {
+    if (item.type !== 'tool_call' || item.status !== 'ended' || Date.parse(item.created_at) < this.start ||
+        !['failed', 'rejected', 'denied', 'cancelled', 'killed', 'timed_out', 'error'].includes(item.outcome)) return;
+    const error = typeof item.error === 'string' ? item.error : item.error?.message || '';
+    const reason = /user rejected the approval/i.test(error) ? '用户拒绝'
+      : ['rejected', 'denied'].includes(item.outcome) || isDeniedToolResult({ is_error: true }, error, item.name)
+        || /\b(?:EPERM|EACCES|EROFS)\b|operation not permitted|permission denied|read.only file system/i.test(error) ? '权限拦截' : '执行失败';
+    this.record(agent, item.item_id, item.name, reason);
+  }
+  wire(agent, event) {
+    if (!event?.toolCallId) return;
+    const key = JSON.stringify([agent, event.toolCallId]);
+    if (event.type === 'tool.call') this.calls.set(key, event.name);
+    if (event.type !== 'tool.result') return;
+    const name = this.calls.get(key);
+    this.calls.delete(key);
+    if (event.result?.isError !== true) return;
+    this.item(agent, { type: 'tool_call', item_id: event.toolCallId, name, status: 'ended',
+      outcome: 'failed', error: event.result.output });
+  }
+  summary() {
+    if (!this.failures.size) return;
+    const items = [...this.failures.values()].sort((a, b) =>
+      Number(a.reason === '执行失败') - Number(b.reason === '执行失败'));
+    const rejected = items.filter(i => i.reason === '用户拒绝').length;
+    const blocked = items.filter(i => i.reason === '权限拦截').length;
+    const failed = items.length - rejected - blocked;
+    const counts = [rejected && '用户拒绝 ' + rejected + ' 次', blocked && '权限拦截 ' + blocked + ' 次',
+      failed && '工具执行失败 ' + failed + ' 次'].filter(Boolean);
+    return { total: items.length, denied: rejected + blocked, items: items.slice(0, 20),
+      message: counts.join('，') + '。请核对未完成的操作。' };
+  }
+}
+
 // Incremental byte cursors prevent counting reconnects and overlapping turn totals.
 // Only current-run wire records are considered. Estimates never become paid usage.
 export class Usage {
@@ -95,8 +149,9 @@ export class Usage {
     this.start = start;
     this.offsets = new Map();
     this.rows = new Map();
+    this.records = [];
   }
-  read(dir) {
+  read(dir, issues, final = false) {
     if (!dir) return;
     const agents = path.join(dir, 'agents');
     let entries;
@@ -122,53 +177,68 @@ export class Usage {
         const opened = fs.fstatSync(fd);
         if (opened.dev !== stat.dev || opened.ino !== stat.ino) continue;
         const bytes = Buffer.alloc(Math.min(stat.size - cursor, 16 * 1024 * 1024));
-        const size = fs.readSync(fd, bytes, 0, bytes.length, cursor);
-        const end = bytes.subarray(0, size).lastIndexOf(10) + 1;
-        this.offsets.set(file, { id, offset: cursor + (end || (size === 16 * 1024 * 1024 ? size : 0)) });
-        for (const line of bytes.toString('utf8', 0, end).split('\n')) {
-          if (!line.includes('usage.record')) continue;
-          let event;
-          try {
-            event = JSON.parse(line);
-          } catch {
-            continue;
-          }
-          if (
-            event.type !== 'usage.record' ||
-            event.usageScope !== 'turn' ||
-            !(event.time >= this.start) ||
-            !event.usage
-          )
-            continue;
-          const u = event.usage;
-          const source = u.source || 'unknown';
-          const key = JSON.stringify([d.name, event.model, source]);
-          const row = this.rows.get(key) || {
-            agent: d.name,
-            model: event.model,
-            source,
-            input: 0,
-            output: 0,
-            read: 0,
-            write: 0,
-            total: 0,
-            requests: 0,
-          };
-          const nums = [u.inputOther, u.output, u.inputCacheRead ?? 0, u.inputCacheCreation ?? 0];
-          if (!nums.every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
-          row.requests++;
-          row.input += nums[0];
-          row.output += nums[1];
-          row.read += nums[2];
-          row.write += nums[3];
-          row.total += nums.reduce((a, b) => a + b, 0);
-          this.rows.set(key, row);
-        }
+        let offset = cursor;
+        // Drain all remaining chunks on exit, including a complete JSON record
+        // that the CLI did not terminate with a newline. Ignore partial JSON.
+        do {
+          const size = fs.readSync(fd, bytes, 0, Math.min(bytes.length, stat.size - offset), offset);
+          if (!size) break;
+          const end = final && offset + size === stat.size ? size : bytes.subarray(0, size).lastIndexOf(10) + 1;
+          if (!end && size < 16 * 1024 * 1024) break;
+          offset += end || size;
+          this.offsets.set(file, { id, offset });
+          this.consume(bytes.toString('utf8', 0, end), d.name, issues);
+        } while (final && offset < stat.size);
       } catch (error) {
         if (error.code !== 'ENOENT') throw error;
       } finally {
         if (fd !== undefined) fs.closeSync(fd);
       }
+    }
+  }
+  consume(text, agent, issues) {
+    for (const line of text.split('\n')) {
+      if (!line.includes('usage.record') && !(issues && /"tool\.(call|result)"/.test(line))) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (issues && event?.type === 'context.append_loop_event' && event.time >= this.start)
+        issues.wire(agent, event.event);
+      if (
+        event?.type !== 'usage.record' ||
+        event.usageScope !== 'turn' ||
+        !(event.time >= this.start) ||
+        !event.usage
+      )
+        continue;
+      const u = event.usage;
+      const source = u.source || 'unknown';
+      const key = JSON.stringify([agent, event.model, source]);
+      const row = this.rows.get(key) || {
+        agent,
+        model: event.model,
+        source,
+        input: 0,
+        output: 0,
+        read: 0,
+        write: 0,
+        total: 0,
+        requests: 0,
+      };
+      const nums = [u.inputOther, u.output, u.inputCacheRead ?? 0, u.inputCacheCreation ?? 0];
+      if (!nums.every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
+      const total = nums.reduce((a, b) => a + b, 0);
+      this.records.push({ agent, model: event.model, source, total, output: nums[1], read: nums[2], write: nums[3] });
+      row.requests++;
+      row.input += nums[0];
+      row.output += nums[1];
+      row.read += nums[2];
+      row.write += nums[3];
+      row.total += total;
+      this.rows.set(key, row);
     }
   }
   data(basis = 'net') {

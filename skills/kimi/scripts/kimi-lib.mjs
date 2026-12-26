@@ -396,7 +396,8 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   const cliErrorLine = run.cliErrorLine || (!recovered?.completed && !run.timeoutSignaledAt && !run.stopSignaledAt
     ? recoverStderrError(run.stderrFile) : null);
   const failed = Boolean(recovered?.apiError || run.apiError || cliErrorLine);
-  const completed = !failed && Boolean(recovered?.completed);
+  const intercepted = Boolean(recovered?.intercepted || run.intercepted);
+  const completed = !failed && !intercepted && Boolean(recovered?.completed);
   const timedOut = !completed && !failed && Boolean(run.timeoutSignaledAt);
   const stopped = !completed && !failed && !timedOut && Boolean(run.stopSignaledAt);
   // 日志最后一次写入的时间 ≈ Kimi 真正跑完的时间（监督进程只记录到它自己退出为止）
@@ -412,11 +413,11 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
   const durationS = Math.max(0, Math.round((finishedAt - (startedAt || finishedAt)) / 1000));
   return attachTowerDelivery({
     ...run,
-    status: completed ? "done" : failed ? "failed" : timedOut ? "timeout" : stopped ? "stopped" : "orphaned",
+    status: completed ? "done" : failed ? "failed" : timedOut ? "timeout" : stopped ? "stopped" : intercepted ? "failed" : "orphaned",
     finishedAt,
     durationS,
     elapsedS: durationS,
-    step: completed ? "已完成（后台跑完）" : failed ? "失败" : timedOut ? "超时中断" : stopped ? "已中断" : "已结束（未监督）",
+    step: intercepted && !timedOut && !stopped ? "待复核" : completed ? "已完成（后台跑完）" : failed ? "失败" : timedOut ? "超时中断" : stopped ? "已中断" : "已结束（未监督）",
     active: false,
     note: completed
       ? "监督进程已退出，Kimi 在独立进程组内自行跑完；退出码未能收集，结果与改动摘要为事后补采"
@@ -432,7 +433,7 @@ export function finalizeOrphan(run, interruptedNote = ORPHAN_INTERRUPTED_NOTE) {
     logs: recovered?.logs?.length ? recovered.logs : run.logs || [],
     apiError: recovered?.apiError || run.apiError || null,
     cliErrorLine,
-    intercepted: Boolean(recovered?.intercepted || run.intercepted),
+    intercepted,
     interceptions: recovered?.interceptions?.length ? recovered.interceptions : run.interceptions || [],
     exitCode: null,
     git: summarizeRunGit(run.workspace, run.git, git, run.gitFingerprint),

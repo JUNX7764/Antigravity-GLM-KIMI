@@ -2559,3 +2559,111 @@ test('已结束且缺少协作快照时提示缺失，切换工作区立即清�
   assert.equal(await page.isVisible('#teamPanel'), false);
   assert.equal(await page.textContent('#teamBody'), '');
 });
+
+test('协作漏答保留已填内容，弹窗中指出首个空题，改正后只提交一次', browserOnly, async t => {
+  const page = await consolePage(t, 'question-validation');
+  const activeRun = liveRun('run-qa', 'conv-question-validation', { execution: 'swarm' });
+  await page.route('**/api/status?**', route => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model }, activeRun, teams: [activeRun],
+  } }));
+  const questions = [1, 2].map(i => ({
+    id: 'q' + i, question: '选择方案' + i, allow_other: i === 2, multi_select: i === 2,
+    options: [{ id: 'A', label: '甲' }, { id: 'B', label: '乙' }],
+  }));
+  await page.route('**/api/team?**', route => route.fulfill({ json: { ok: true, newest: true,
+    team: { ...activeRun, phase: '等待你的决定', missions: [], tasks: [], interactions: [
+      { kind: 'question', interaction_id: 'q', request: { questions } },
+    ] } } }));
+  const posts = [];
+  await page.route('**/api/team/control', route => {
+    posts.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.setViewportSize({ width: 320, height: 500 });
+  await page.goto(base);
+  await page.click('#tab-task');
+  const dialog = page.locator('#teamDialog');
+  const submit = dialog.getByRole('button', { name: '提交回答' });
+  await page.getByRole('button', { name: '回答问题' }).click();
+  const fields = dialog.locator('select');
+  await fields.first().selectOption('B');
+  await submit.click();
+  assert.equal(posts.length, 0);
+  const alert = dialog.getByRole('alert');
+  assert.equal(await alert.isVisible(), true);
+  assert.match(await alert.innerText(), /第 2 个问题/);
+  assert.equal(await fields.last().evaluate(node => node === document.activeElement), true);
+  assert.equal(await fields.last().getAttribute('aria-invalid'), 'true');
+  assert.equal(await fields.first().inputValue(), 'B');
+  assert.equal(await page.textContent('#notice'), '');
+  if (process.env.KIMI_UI_GUARDS) await page.screenshot({ path: path.join(process.env.KIMI_UI_GUARDS, 'question-error.png') });
+  await dialog.locator('textarea').fill('自定义');
+  assert.equal(await alert.isVisible(), false);
+  await submit.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(posts.map(p => p.answers), [{ q1: { kind: 'single', option_id: 'B' }, q2: { kind: 'other', text: '自定义' } }]);
+});
+
+test('窄屏应用和清理后标签单行可见，完整动作保留在状态卡及读屏提示', browserOnly, async t => {
+  const page = await consolePage(t, 'compact-result');
+  const lastRun = liveRun('run-applied', 'conv-compact-result', { execution: 'tower', towerKey: 'run-applied',
+    status: 'done', finishedAt: Date.now(), appliedAt: Date.now(), step: '已完成' });
+  await page.route('**/api/status?**', route => route.fulfill({ json: { ok: true, workspace: current,
+    defaults: { model }, lastRun, activeRun: null } }));
+  await page.route('**/api/diff?**', route => route.fulfill({ json: { ok: true, workspace: current, isRepo: true,
+    files: [{ path: 'result.txt', status: 'M', added: 1, patch: '+ok' }], summary: { files: 1, added: 1, deleted: 0 } } }));
+  for (const cleaned of [false, true]) {
+    if (cleaned) lastRun.cleanedAt = Date.now();
+    await page.goto(base);
+    await page.click('#tab-task');
+    await page.locator('#diffCount').waitFor();
+    const full = cleaned ? '已移入废纸篓' : '成果已应用至原项目';
+    await page.waitForFunction(text => document.querySelector('#run').textContent.includes(text), full);
+    assert((await page.textContent('#taskAnnouncement')).includes(full));
+    for (const width of [320, 375, 430, 550]) {
+      await page.setViewportSize({ width, height: 820 });
+      const metrics = await page.evaluate(() => {
+        const tab = document.querySelector('.tablist');
+        return { fits: tab.scrollWidth <= tab.clientWidth && document.documentElement.scrollWidth <= innerWidth,
+          single: [...tab.querySelectorAll('.tab, .tab-count')].every(el => el.offsetHeight <= 34 && el.scrollHeight <= el.clientHeight + 1) };
+      });
+      assert.deepEqual(metrics, { fits: true, single: true }, 'width=' + width + ' cleaned=' + cleaned);
+      if (process.env.KIMI_UI_GUARDS && width <= 375) await page.screenshot({
+        path: path.join(process.env.KIMI_UI_GUARDS, 'tabs-' + width + '-' + cleaned + '.png'),
+      });
+    }
+  }
+});
+
+test('窄屏显示待复核、被拒工具与回执缺失，子任务成功数不会掩盖问题', browserOnly, async t => {
+  const page = await consolePage(t, 'team-review');
+  const issues = { total: 1, denied: 1, items: [{ agent: 'main', tool: 'Write', reason: '用户拒绝' }],
+    message: '用户拒绝 1 次。请核对未完成的操作。' };
+  const lastRun = liveRun('run-team-review', 'conv-team-review', { execution: 'swarm', status: 'failed',
+    step: '待复核', finishedAt: Date.now(), intercepted: true, team: { issues, usageIncomplete: true },
+    apiError: { code: 'KAP_PERMISSION_DENIED', message: issues.message } });
+  const team = { ...lastRun, phase: '待复核', issues, missions: [], interactions: [],
+    tasks: [1, 2].map(i => ({ id: 'sub' + i, name: 'check' + i, kind: 'subagent', outcome: 'completed', status: 'ended' })),
+    usage: { metered: true, received: 1, missing: 1, incomplete: true, total: 9748, budgetUsed: 9108, cacheRead: 640,
+      rows: [{ input: 9060, output: 48, read: 640, write: 0, source: 'provider', requests: 1, agent: '未归属', model }] } };
+  await page.route('**/api/status?**', route => route.fulfill({ json: {
+    ok: true, workspace: current, defaults: { model }, lastRun, activeRun: null, teams: [lastRun],
+  } }));
+  await page.route('**/api/team?**', route => route.fulfill({ json: { ok: true, newest: true, team } }));
+  await page.setViewportSize({ width: 320, height: 860 });
+  await page.goto(base);
+  await page.click('#tab-task');
+  await page.locator('#teamBody summary').filter({ hasText: '未成功的操作' }).click();
+  await page.locator('#teamBody summary').filter({ hasText: '已知用量' }).click();
+  await page.locator('#teamBody details[data-key="usage"][open] p').filter({ hasText: '未归属' }).waitFor();
+  assert.equal(await page.innerText('#taskTabStatus'), '待复核');
+  assert.match(await page.innerText('#runDiagnosticsText'), /回执不全/);
+  const text = await page.innerText('#teamBody');
+  for (const part of ['待复核', '2 / 2', 'main · Write · 用户拒绝', '缺少 1 份', '实际用量未知', '未归属'])
+    assert(text.includes(part), text);
+  assert.doesNotMatch(text, /全部完成|已完成|含估算/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  if (process.env.KIMI_UI_GUARDS) await page.locator('#teamPanel').screenshot({
+    path: path.join(process.env.KIMI_UI_GUARDS, 'review-320.png'),
+  });
+});

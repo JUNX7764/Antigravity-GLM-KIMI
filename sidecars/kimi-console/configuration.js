@@ -502,11 +502,11 @@ function renderContext() {
 
 function paintHealth(h) {
   state.health = h;
-  const cliOk = !!(h.cli && h.config);
+  const cliOk = !!(h.cli && h.config && !h.fenceError);
   $('cliDot').dataset.tone = cliOk ? 'ok' : 'bad';
   $('localDot').dataset.tone = h.local ? 'ok' : 'bad';
   $('healthDot').dataset.tone = cliOk ? (h.local ? 'ok' : 'warn') : 'bad';
-  $('cliNote').textContent = [cliOk ? ['CLI', state.status?.cliCapabilities?.kimiVersion, '· 配置可用'].filter(Boolean).join(' ') : (h.configError || '配置或 CLI 不可用'), h.loginNote].filter(Boolean).join('；');
+  $('cliNote').textContent = [cliOk ? ['CLI', state.status?.cliCapabilities?.kimiVersion, '· 配置可用'].filter(Boolean).join(' ') : (h.fenceError || h.configError || '配置或 CLI 不可用'), h.loginNote].filter(Boolean).join('；');
   $('localHealthNote').textContent = h.local ? '本地服务已响应' : '本地 8001 未响应';
   renderLocalNote();
 }
