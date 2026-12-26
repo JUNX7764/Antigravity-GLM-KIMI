@@ -27,7 +27,24 @@ jobs:
       - name: Install filesystem isolation and trash support
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap trash-cli
+          sudo apt-get install -y --no-install-recommends apparmor bubblewrap trash-cli
+      - name: Check bubblewrap in the hosted Ubuntu runner
+        run: |
+          set -euo pipefail
+          probe=(/usr/bin/bwrap --ro-bind / / --dev /dev -- /usr/bin/true)
+          if ! "${probe[@]}"; then
+            # Noble restricts user namespaces. Grant only the packaged executable
+            # access on this disposable VM, keeping the system-wide setting intact.
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            "${probe[@]}"
+          fi
       - name: Install isolated browser test tools
         run: |
           tools="$RUNNER_TEMP/kimi-browser"

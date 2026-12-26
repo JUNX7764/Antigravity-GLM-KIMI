@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
-import { fencedCommand } from '../skills/kimi/scripts/write-fence.mjs';
+import childProcess, { spawnSync } from 'node:child_process';
+import { fenceProgram, fencedCommand } from '../skills/kimi/scripts/write-fence.mjs';
 import { moveToTrash } from '../skills/kimi/scripts/runtime.mjs';
 
 function fixture(t) {
@@ -22,6 +22,22 @@ function fixture(t) {
   });
   return { base, workspace, home, state };
 }
+
+test('隔离工具存在但无法启动或超时，体检和派活均拒绝继续', t => {
+  const { workspace, state } = fixture(t);
+  const probe = t.mock.method(childProcess, 'spawnSync', () => ({ status: 1 }));
+  assert.throws(fenceProgram, /无法启用工作区写入隔离/);
+  assert.throws(() => fencedCommand(process.execPath, ['-v'], process.env, workspace), /未启动 Kimi/);
+  assert.deepEqual(fs.readdirSync(state), []);
+  const [, args, options] = probe.mock.calls[0].arguments;
+  assert.equal(args.at(-1), '/usr/bin/true');
+  assert.ok(options.timeout > 0);
+  assert.deepEqual(Object.keys(options.env), ['PATH']);
+  probe.mock.mockImplementation(() => ({ status: null, error: { code: 'ETIMEDOUT' } }));
+  assert.throws(fenceProgram, /无法启用/);
+  probe.mock.mockImplementation(() => ({ status: null, error: { code: 'ENOENT' } }));
+  assert.throws(fenceProgram, /缺少工作区写入隔离/);
+});
 
 test('普通任务的子进程可写项目和临时目录，禁止直接写入、改名或沿链接写到其他位置', t => {
   const { base, workspace, home } = fixture(t);

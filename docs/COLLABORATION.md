@@ -40,6 +40,8 @@ Swarm 最大并发默认 4，可选 1 至 32。Tower 只把该值作为建议，
 
 macOS 使用 `/usr/bin/sandbox-exec`，Linux 需要 `/usr/bin/bwrap` 和可用的用户命名空间。隔离工具缺失或无法运行时，任务不会以普通未隔离进程重试。文件读取、网络访问和已在运行的外部服务仍需另行管理。
 
+环境体检和派活前都会在隔离环境里试运行 `/usr/bin/true`。如果 Ubuntu 上已经安装了 bubblewrap，体检仍失败，请检查用户命名空间权限，并让系统管理员核对 [Ubuntu 的 AppArmor 应用配置](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions) 是否允许 `/usr/bin/bwrap` 使用它。插件不会修改系统策略。
+
 ## Tower 的工作区与权限
 
 - 选中 Tower 后，在「执行目录（源码仓库）」核对路径。控制台先检查当前目录，列出同级可见 Git 仓库。也可选「输入其他仓库路径…」，粘贴绝对路径或以 `~/` 开头的路径。选中子目录时，列表会补上仓库根目录供选择。不会自动换库、初始化仓库或提交文件。

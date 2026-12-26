@@ -79,7 +79,7 @@ if command -v node >/dev/null 2>&1; then
       console.log(fenceProgram());
     } catch (e) { console.log(e.message); process.exitCode = 1; }
   ' "$ROOT/skills/kimi/scripts/write-fence.mjs"); then
-    ok "找到工作区写入隔离工具 $FENCE"
+    ok "工作区写入隔离工具试运行通过 $FENCE"
   else
     fail "$FENCE"
   fi

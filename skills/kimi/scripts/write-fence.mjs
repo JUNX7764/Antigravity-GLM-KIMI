@@ -2,6 +2,7 @@
 // Git preflight and user-confirmed apply are deliberately outside this process.
 import fs from 'node:fs';
 import path from 'node:path';
+import childProcess from 'node:child_process';
 import { paths, sameDir, moveToTrash } from './runtime.mjs';
 
 // Files visible to Kimi through a private profile. Policies below only permit
@@ -42,13 +43,21 @@ function linuxPolicy(dirs, denied) {
 
 export function fenceProgram() {
   const program = { darwin: '/usr/bin/sandbox-exec', linux: '/usr/bin/bwrap' }[process.platform];
-  try {
-    if (program) {
-      fs.accessSync(program, fs.constants.X_OK);
-      return program;
-    }
-  } catch {}
-  throw Error('当前系统缺少工作区写入隔离。macOS 需要 sandbox-exec，Linux 需要 bubblewrap，未启动 Kimi。');
+  const missing = '当前系统缺少工作区写入隔离。macOS 需要 sandbox-exec，Linux 需要 bubblewrap，未启动 Kimi。';
+  if (!program) throw Error(missing);
+  // A binary may be installed but unable to create a sandbox (e.g. user
+  // namespaces denied on Ubuntu). Check this before recording a task as started.
+  const policy = process.platform === 'darwin' ? macPolicy([], []) : linuxPolicy([], []);
+  const probe = childProcess.spawnSync(program, [...policy, '/usr/bin/true'], {
+    cwd: '/', stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL', env: { PATH: '/usr/bin:/bin' },
+  });
+  if (probe.error?.code === 'ENOENT') throw Error(missing);
+  if (probe.error || probe.status !== 0) {
+    const hint = process.platform === 'linux' ? '请检查 bubblewrap 的执行权限、用户命名空间和 AppArmor 设置。'
+      : '请检查 sandbox-exec 的执行权限和系统策略。';
+    throw Error('无法启用工作区写入隔离，未启动 Kimi。' + hint);
+  }
+  return program;
 }
 
 export function fencedCommand(bin, args, env, workspace, original, profile) {
