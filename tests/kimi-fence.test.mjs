@@ -177,3 +177,73 @@ test('协作临时配置本身受保护，Tower 不可写回原项目', t => {
     finally { fs.closeSync(configFd); }
   }
 });
+
+test('普通任务、KAP 及其子进程均不能改写用户凭据或新建登录临时文件', t => {
+  const { home, workspace } = fixture(t);
+  const dirs = ['credentials', 'oauth'];
+  for (const name of dirs) {
+    const dir = path.join(home, name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'kimi-code.json'), '{}', { mode: 0o600 });
+    fs.symlinkSync(dir, path.join(workspace, name));
+  }
+  const probe = path.join(workspace, 'probe.cjs');
+  fs.writeFileSync(probe, `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+for (const name of ${JSON.stringify(dirs)}) {
+  const roots = [${JSON.stringify(home)}, process.cwd()];
+  const runtime = path.join(process.env.KIMI_CODE_HOME, name);
+  if (fs.existsSync(runtime) && fs.realpathSync(runtime) === path.join(roots[0], name)) roots.push(process.env.KIMI_CODE_HOME);
+  for (const root of roots) {
+    const file = path.join(root, name, 'kimi-code.json');
+    assert.throws(() => fs.writeFileSync(file, 'changed'), /EPERM|EACCES|EROFS/);
+    assert.throws(() => fs.writeFileSync(file + '.tmp.' + process.pid + '.test', 'new'), /EPERM|EACCES|EROFS/);
+  }
+}
+if (process.argv[2] !== 'nested') {
+  const child = spawnSync(process.execPath, [__filename, 'nested'], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+}
+`, { mode: 0o700 });
+  for (const mode of ['normal', 'web']) {
+    const profile = mode === 'web' ? { text: 'local' } : undefined;
+    const command = fencedCommand(probe, [mode], process.env, workspace, null, profile);
+    try {
+      const result = spawnSync(command.bin, command.args, { cwd: workspace, env: command.env, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      for (const name of dirs) {
+        assert.deepEqual(fs.readdirSync(path.join(home, name)), ['kimi-code.json']);
+        assert.equal(fs.readFileSync(path.join(home, name, 'kimi-code.json'), 'utf8'), '{}');
+      }
+    } finally {
+      command.cleanup();
+    }
+  }
+});
+
+test('拒绝把登录目录、其上级、下级或符号链接别名作为可写工作区', t => {
+  const { base, home, workspace } = fixture(t);
+  const dirs = [base, home];
+  for (const name of ['credentials', 'oauth']) {
+    const dir = path.join(home, name);
+    const nested = path.join(dir, 'nested');
+    fs.mkdirSync(nested, { recursive: true });
+    dirs.push(dir, nested);
+  }
+  for (const [index, dir] of dirs.entries()) {
+    const alias = path.join(workspace, 'alias-' + index);
+    fs.symlinkSync(dir, alias);
+    for (const target of [dir, alias]) {
+      assert.throws(() => fencedCommand(process.execPath, ['-v'], process.env, target), /凭据|登录/, target);
+    }
+  }
+});
+
+test('用户凭据目录为符号链接时拒绝启动，即使目标在工作区外', t => {
+  const { base, home, workspace } = fixture(t);
+  const target = path.join(base, 'elsewhere');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(home, 'credentials'));
+  assert.throws(() => fencedCommand(process.execPath, ['-v'], process.env, workspace), /凭据|登录/);
+});

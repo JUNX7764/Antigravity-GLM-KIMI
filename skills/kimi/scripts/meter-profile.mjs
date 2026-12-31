@@ -63,6 +63,7 @@ export function meterProfile(source, run, origin, environment = process.env) {
   if (environment.KIMI_MODEL_NAME) unsupported('不支持环境变量 KIMI_MODEL_NAME 覆盖模型');
   if (environment.KIMI_CODE_CUSTOM_HEADERS) unsupported('不支持环境变量 KIMI_CODE_CUSTOM_HEADERS 覆盖请求头');
   const providers = Object.create(null), models = Object.create(null);
+  let managedOAuth;
   const allowed = new Set([main.alias, ...pool.map(m => m.alias)]);
   // A provider's CLI-side credential is a random task token supplied in the
   // environment. The original API key stays in the forwarding process. For
@@ -96,6 +97,7 @@ export function meterProfile(source, run, origin, environment = process.env) {
         token = env[provider.api_key_env] = randomBytes(24).toString('hex');
       }
       if (name === 'managed:kimi-code') {
+        if (oauth) managedOAuth = { base_url: def.base_url, oauth: def.oauth };
         if (environment.KIMI_CODE_BASE_URL && environment.KIMI_CODE_BASE_URL !== def.base_url)
           unsupported('环境变量 KIMI_CODE_BASE_URL 与配置不一致');
         env.KIMI_CODE_BASE_URL = provider.base_url;
@@ -126,5 +128,5 @@ export function meterProfile(source, run, origin, environment = process.env) {
   }
   const text = Object.entries(doc).map(([key, v]) => JSON.stringify(key) + ' = ' + encode(v)).join('\n') + '\n';
   if (JSON.stringify(parseToml(text)) !== JSON.stringify(doc)) unsupported('生成的临时配置无法无损往返解析');
-  return { profile: { text, env }, routes };
+  return { profile: { text, env, managedOAuth }, routes };
 }

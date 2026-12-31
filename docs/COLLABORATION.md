@@ -1,4 +1,4 @@
-# v0.5.1 协作与验收指南
+# v0.5.2 协作与验收指南
 
 ## 怎么选
 
@@ -102,4 +102,5 @@ KAP 仅在回环地址随机端口启动。令牌保留在进程内，HTTP 请�
 - `bash scripts/test-full.sh` 用已有 Playwright 和 Chrome 运行全套回归，要求无跳过。
 - `bash scripts/test-release.sh` 连续执行交付文件检查、全套回归和真实 CLI 集成验证。环境要求及 Git 跟踪检查见 [CLI 手册](CLI.md#发版前验收)。
 - `node scripts/test-kap.mjs` 使用已安装的真实 Kimi CLI、回环模拟模型和 .tmp 临时仓库。需要本机有 git、trash 和 Node.js 24。脚本只在测试仓库提交演示文本，结束后移入废纸篓。
+- `node scripts/test-oauth.mjs` 使用真实 CLI 和本机模拟账号，验证原会话接续、执行中续期、并发、计量、宿主取消等待和账号拒绝。测试使用独立目录，不使用真实登录信息或付费模型。
 - 上述测试验证调度和控制链路。真实云端模型的规划质量、花费、宿主内交互及跨平台隔离需要单独验收。

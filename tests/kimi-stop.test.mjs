@@ -24,16 +24,20 @@ async function waitUntil(check) {
 // 独立 HOME、模拟 ps / lsof。所有信号仅针对本用例实际启动的子进程。
 function fixture(t) {
   fs.mkdirSync(path.join(root, '.tmp'), { recursive: true });
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(root, '.tmp/kimi-stop-')));
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(root, '.tmp/kimi-stop-')));
+  // The fake CLI writes signal markers in the project. Its Kimi profile, like
+  // the real user's, must never be a descendant of that project.
+  const dir = path.join(base, 'project'), home = path.join(base, 'profile');
+  for (const folder of [dir, home]) fs.mkdirSync(folder);
   const file = name => path.join(dir, name);
   const write = (name, text) => fs.writeFileSync(file(name), text, { mode: 0o700 });
   const env = {
-    HOME: dir, TMPDIR: dir, KIMI_CODE_HOME: dir, KIMI_COLLABORATOR_STATE_HOME: dir,
+    HOME: dir, TMPDIR: dir, KIMI_CODE_HOME: home, KIMI_COLLABORATOR_STATE_HOME: dir,
     KIMI_BIN: file('kimi'), STATUS: file('antigravity-kimi-status.json'), KIMI_UPDATE_CHECK: '0',
     PATH: [dir, path.dirname(process.execPath), '/bin', '/usr/bin'].join(path.delimiter),
   };
   const read = () => JSON.parse(fs.readFileSync(env.STATUS, 'utf8'));
-  write('config.toml', `default_model = "test/k3"
+  fs.writeFileSync(path.join(home, 'config.toml'), `default_model = "test/k3"
 [providers.test]
 type = "kimi"
 base_url = "https://example.invalid"
@@ -102,8 +106,8 @@ setTimeout(finish, 15000);`);
   const stop = id => cli(['stop', '--run-id', id]);
   const ready = () => waitUntil(() => fs.existsSync(file('ready')));
   t.after(() => {
-    const result = spawnSync('trash', [dir], { stdio: 'ignore' });
-    if (result.status !== 0) t.diagnostic('临时夹具保留于 ' + dir);
+    const result = spawnSync('trash', [base], { stdio: 'ignore' });
+    if (result.status !== 0) t.diagnostic('临时夹具保留于 ' + base);
   });
   return { dir, file, write, read, run, stop, launch, ready };
 }

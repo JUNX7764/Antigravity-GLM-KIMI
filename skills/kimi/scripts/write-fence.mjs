@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import childProcess from 'node:child_process';
-import { paths, sameDir, trashOrRemove, readJsonSafe, isPidAlive, KIMI_HOME_LINKS } from './runtime.mjs';
+import { paths, sameDir, normalizeWorkspace, trashOrRemove, readJsonSafe, isPidAlive, KIMI_HOME_LINKS } from './runtime.mjs';
+import { checkLoginPaths, managedAccount, prepareRefresh } from './oauth-refresh.mjs';
 
 // Files visible to Kimi through a private profile. Policies below only permit
 // writes to the work area, session data and the task's disposable runtime.
@@ -36,7 +37,7 @@ function writableFile(root, name) {
   return target;
 }
 
-function macPolicy(dirs, denied, files = []) {
+function macPolicy(dirs, denied, files = [], pinned) {
   const args = [];
   const match = (kind, file) => {
     const id = 'P' + args.length;
@@ -48,7 +49,8 @@ function macPolicy(dirs, denied, files = []) {
   // Supply every path as data. Spaces, quotes and parentheses are valid filenames.
   args.push('-p', '(version 1)(allow default)(deny file-write*)' +
     '(allow file-write* (literal "/dev/null") (literal "/dev/tty") ' + allow.join(' ') + ')' +
-    (deny.length ? '(deny file-write* ' + deny.join(' ') + ')' : ''));
+    (deny.length ? '(deny file-write* ' + deny.join(' ') + ')' : '') +
+    (pinned ? '(deny file-write-unlink ' + match('literal', pinned) + ')' : ''));
   return args;
 }
 
@@ -87,10 +89,12 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
   if (dir === path.parse(dir).root || !fs.statSync(dir).isDirectory())
     throw Error('请指定具体项目目录，不能在文件系统根目录运行。');
   const { home, stateHome } = paths();
+  checkLoginPaths(normalizeWorkspace(home), dir, normalizeWorkspace(stateHome));
   fs.mkdirSync(stateHome, { recursive: true, mode: 0o700 });
   const root = fs.realpathSync(home);
   const state = fs.realpathSync(stateHome);
   const source = fs.realpathSync(env.KIMI_CODE_HOME || root);
+  const account = managedAccount(root, args, env, profile);
   const writable = [dir, ...['sessions', 'locks', 'logs'].map(name => subdirectory(root, name))];
   const writableFiles = [writableFile(root, 'session_index.jsonl')];
   const denied = original ? [original.workspace, original.base.common].map(p => fs.realpathSync(p)) : [];
@@ -98,7 +102,7 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
     throw Error('执行副本不能位于受保护的原项目内。');
   const temp = fs.mkdtempSync(path.join(subdirectory(state, '.tmp'), runPrefix));
   const ownerPath = path.join(temp, runOwnerFile);
-  let configFd;
+  let configFd, refresh;
   let configIdentity = null;
   const writeOwner = (childPid) =>
     fs.writeFileSync(
@@ -107,6 +111,7 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
       { mode: 0o600 },
     );
   const cleanup = () => {
+    refresh?.stop();
     if (configFd !== undefined) {
       // The descriptor always points at our own file, even after a rename.
       try { fs.ftruncateSync(configFd, 0); }
@@ -118,18 +123,30 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
   try {
     writeOwner(null);
     denied.push(ownerPath);
-    writable.push(temp);
+    const scratch = account ? subdirectory(temp, 'scratch') : temp;
     if (args[0] === 'web' && process.platform === 'darwin') {
       // The CLI extracts 32 MB of static UI files on every cold start. Reuse
       // only these assets, never the user's executable/native cache.
       const cache = subdirectory(state, 'antigravity-kimi-web-cache');
-      const web = path.join(temp, 'Library/Caches/kimi-code');
+      const web = path.join(scratch, 'Library/Caches/kimi-code');
       fs.mkdirSync(web, { recursive: true, mode: 0o700 });
       fs.symlinkSync(cache, path.join(web, 'web'));
       writable.push(cache);
     }
     const runtime = subdirectory(temp, 'runtime');
+    if (account) {
+      refresh = prepareRefresh({
+        root, account, temp, runtime, bin, writable,
+        helperCommand(argv, dirs) {
+          const limits = process.platform === 'darwin' ? macPolicy(dirs, []) : linuxPolicy(dirs, [], true);
+          return { bin: program, args: [...limits, ...argv] };
+        },
+      });
+      writable.push(runtime, refresh.gate);
+    }
+    writable.push(scratch);
     for (const name of userFiles) {
+      if (name === 'credentials' && account) continue;
       if (profile && name === 'config.toml') continue;
       let src = path.join(source, name);
       if (name !== 'config.toml' && !fs.existsSync(src) && source !== root) src = path.join(root, name);
@@ -145,13 +162,18 @@ export function fencedCommand(bin, args, env, workspace, original, profile) {
       denied.push(config);
     }
     const policy = process.platform === 'darwin'
-      ? macPolicy(writable, denied, writableFiles)
+      ? macPolicy(writable, denied, writableFiles, refresh?.gate)
       : linuxPolicy(writable, denied, args[0] === 'web', writableFiles);
     return {
       bin: program, args: [...policy, bin, ...args],
-      env: { ...env, ...profile?.env, KIMI_CODE_HOME: runtime, TMPDIR: temp + path.sep, TEMP: temp, TMP: temp,
-        XDG_CACHE_HOME: temp, ...(args[0] === 'web' ? { HOME: temp } : {}) },
-      mark: writeOwner,
+      env: { ...env, ...profile?.env, KIMI_CODE_HOME: runtime, TMPDIR: scratch + path.sep, TEMP: scratch, TMP: scratch,
+        XDG_CACHE_HOME: scratch, ...(args[0] === 'web' ? { HOME: scratch } : {}),
+        ...(account ? { KIMI_DISABLE_OAUTH_LOCK: '0' } : {}) },
+      mark(childPid, fail) {
+        refresh?.start(fail);
+        writeOwner(childPid);
+      },
+      drainRefresh: refresh?.drain,
       cleanup,
     };
   } catch (e) {

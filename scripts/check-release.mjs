@@ -20,7 +20,7 @@ const inputs = [
 ];
 const release = [
   '.github/workflows/regression.yml', 'README.md', 'docs/COLLABORATION.md',
-  'scripts/test-full.sh', 'scripts/test-release.sh', 'scripts/test-kap.mjs', 'scripts/verify-agy.mjs',
+  'scripts/test-full.sh', 'scripts/test-release.sh', 'scripts/test-kap.mjs', 'scripts/test-oauth.mjs', 'scripts/verify-agy.mjs',
   'tests/kimi-team.test.mjs', 'tests/kimi-storage.test.mjs', 'tests/kimi-console.test.mjs',
 ];
 

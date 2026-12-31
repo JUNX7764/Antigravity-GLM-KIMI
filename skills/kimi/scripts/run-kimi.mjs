@@ -787,7 +787,7 @@ async function cmdRun(options, positionals) {
   if (plan.mode === "flag") args.push(plan.flag, effort);
   if (resumedSession && sessionId) args.push("-S", sessionId);
   args.push("-m", model.alias, ...permissionArgs, "-p", prompt, "--output-format", "stream-json");
-  let child, command;
+  let child, command, loginFailure;
   const cleanup = () => {
     if (child?.pid && child.exitCode === null && child.signalCode === null) return;
     if (command && !command.cleanup()) warnings.push("任务临时目录未能移入废纸篓。");
@@ -959,7 +959,14 @@ async function cmdRun(options, positionals) {
       }
       child = advanced ? spawn(process.execPath,[teamRunner,runId],{cwd:workspace,detached:true,stdio:['pipe',outFd,errFd],env:childEnv}) : spawn(command.bin, command.args, { cwd: workspace, detached: true, stdio: ["ignore", outFd, errFd], env: command.env });
       if (command && child.pid) {
-        try { command.mark(child.pid); } catch { /* 运行结束时会直接清理临时目录 */ }
+        try {
+          command.mark(child.pid, message => {
+            if (child.exitCode !== null || child.signalCode) return;
+            loginFailure = message;
+            run.warnings.push(message);
+            void killTree(run, child, send => send()).catch(() => {});
+          });
+        } catch { /* 运行结束时会直接清理临时目录 */ }
       }
       if (taskHome && child.pid) {
         try { taskHome.mark(child.pid); }
@@ -1012,7 +1019,7 @@ async function cmdRun(options, positionals) {
     run.cliVersion = progress.cliVersion || run.cliVersion;
     run.finalMessage = truncate(progress.finalMessage, 4000);
     run.toolCalls = progress.toolCalls;
-    run.apiError = progress.apiError;
+    run.apiError = loginFailure ? { code: 'OAUTH_REFRESH', message: loginFailure } : progress.apiError;
     run.cliErrorLine = progress.cliErrorLine;
     run.intercepted = progress.intercepted;
     run.interceptions = progress.interceptions;
@@ -1134,14 +1141,26 @@ async function cmdRun(options, positionals) {
 
   // 监督进程自己被结束（例如 Antigravity 取消等待）时只落盘：Kimi 在独立进程组里继续跑，
   // 之后可用 status 查看、用 stop 中断；两者都退出后，记录会在下次调用时按日志自动收口。
+  let waitCancelled = false;
   const onSupervisorSignal = () => {
+    if (command?.drainRefresh) {
+      // A cancelled host wait must leave the detached CLI's refresh and
+      // timeout handling alive. Explicit stops still target the CLI group.
+      if (!waitCancelled) {
+        waitCancelled = true;
+        if (process.connected) process.disconnect();
+        process.stdout.destroy();
+        process.stderr.destroy();
+      }
+      return;
+    }
     run.supervised = false;
     dirty = true;
     flush();
     process.exit(130);
   };
   const supervisorSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
-  for (const signal of supervisorSignals) process.once(signal, onSupervisorSignal);
+  for (const signal of supervisorSignals) process.on(signal, onSupervisorSignal);
 
   child.once("error", (error) => {
     run.spawnError = error.message;
@@ -1163,6 +1182,7 @@ async function cmdRun(options, positionals) {
   });
   clearInterval(pumpTimer);
   if (stopping) await stopping;
+  await command?.drainRefresh?.();
   cleanup();
   for (const signal of supervisorSignals) process.removeListener(signal, onSupervisorSignal);
   // 把日志里剩余的内容（含最后一行）读完
@@ -1188,7 +1208,7 @@ async function cmdRun(options, positionals) {
   catch { run.warnings.push("本轮补丁未能保存，仅提供改动清单。"); }
   run.active = false;
   const interrupted = Boolean(outcome.signal) || [130, 143, 129].includes(outcome.code);
-  if (run.spawnError) run.status = "failed";
+  if (run.spawnError || loginFailure) run.status = "failed";
   else if (run.timeoutReason) run.status = "timeout";
   else if (interrupted) run.status = "stopped";
   else if (outcome.code === 0 && !run.apiError && !run.intercepted) run.status = "done";
@@ -1238,7 +1258,9 @@ async function cmdRun(options, positionals) {
     run.warnings.push(`最终状态写回失败：${error.message}`);
   }
 
+  if (waitCancelled) return 130;
   const hint =
+    loginFailure ? loginFailure :
     run.apiError?.code === 'KAP_BUDGET' ? '已触发预算保护，请核对用量。不要自动重试或提高预算。' :
     run.team?.issues || run.intercepted ? '请核对未完成的工具操作，不要自行重复已拒绝的操作。' :
     run.status === "done" && run.background && (run.background.failed || run.background.running)

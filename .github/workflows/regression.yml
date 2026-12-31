@@ -132,3 +132,4 @@ jobs:
           test -x /usr/bin/sandbox-exec
           command -v trash
           node scripts/test-kap.mjs
+          node scripts/test-oauth.mjs
